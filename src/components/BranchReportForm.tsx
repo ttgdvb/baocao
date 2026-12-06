@@ -238,13 +238,13 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-      {/* Left column: Quick Status of 8 Branches for the selected date */}
-      <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-5">
-        <div className="flex items-center justify-between pb-4 mb-4 border-b border-slate-100">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-8 items-start">
+      {/* Mobile Quick Branch Selector Grid (Shown on top on mobile, sidebar on desktop) */}
+      <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3.5 mb-3.5 border-b border-slate-100">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Trạng thái gửi báo cáo
+              Chọn nhanh cơ sở báo cáo
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Ngày {formatDateVN(selectedDate)} · Đã nộp {reportsForDate.length}/{activeBranches.length} cơ sở
@@ -256,7 +256,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 type="button"
                 onClick={() => onDateChange(getTodayISO())}
                 className="text-xs text-blue-800 hover:underline px-1.5 py-1 cursor-pointer whitespace-nowrap"
-                title="Chuyển về ngày hôm nay"
               >
                 Hôm nay
               </button>
@@ -270,52 +269,57 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
           </div>
         </div>
 
-        <p className="text-xs text-slate-500 mb-3">
-          Chọn cơ sở bên dưới để nhập mới hoặc cập nhật phiếu báo cáo trong ngày:
-        </p>
-
-        <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+        {/* Mobile 2-column button grid (compact on phone) / Desktop vertical list */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-2 lg:gap-0 lg:divide-y lg:divide-slate-100 lg:border lg:border-slate-200 lg:rounded-lg overflow-hidden">
           {activeBranches.map((branch) => {
             const report = reportsForDate.find((r) => r.branchCode === branch.branchCode);
             const isSelected = branch.branchCode === branchCode;
             const actualCount = report ? getActualTotalStudents(report) : 0;
             const swCount = report ? getSoftwareStudentCount(report) : 0;
-            const diff = swCount - actualCount;
 
             return (
               <button
                 key={branch.branchCode}
                 type="button"
                 onClick={() => setBranchCode(branch.branchCode)}
-                className={`w-full text-left px-3.5 py-3 flex items-center justify-between transition-colors cursor-pointer ${
+                className={`min-h-[48px] w-full text-left px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between rounded-lg lg:rounded-none border lg:border-0 transition-colors cursor-pointer ${
                   isSelected
-                    ? 'bg-blue-50/80 text-blue-950'
-                    : 'bg-white hover:bg-slate-50 text-slate-800'
+                    ? 'bg-blue-900 text-white border-blue-900 lg:bg-blue-50/90 lg:text-blue-950'
+                    : 'bg-slate-50/70 lg:bg-white hover:bg-slate-100 lg:hover:bg-slate-50 text-slate-800 border-slate-200'
                 }`}
               >
-                <div className="min-w-0 pr-2">
-                  <div className="text-sm font-medium truncate flex items-center gap-2">
-                    <span>{branch.branchName}</span>
-                    {isSelected && (
-                      <span className="text-xs text-blue-700 font-normal">· Đang chọn</span>
-                    )}
+                <div className="min-w-0 pr-1">
+                  <div className="text-xs sm:text-sm font-semibold truncate">
+                    {branch.branchName}
                   </div>
-                  <div className="text-xs text-slate-500 mt-0.5 truncate">
+                  <div
+                    className={`text-[11px] mt-0.5 truncate ${
+                      isSelected ? 'text-blue-100 lg:text-slate-600' : 'text-slate-500'
+                    }`}
+                  >
                     {report
-                      ? `Thực tế: ${formatNumberVN(actualCount)} (Đi học ${formatNumberVN(
-                          report.attendingCount
-                        )}) · Phần mềm: ${formatNumberVN(swCount)}${
-                          diff !== 0 ? ` (${diff > 0 ? '+' : ''}${diff})` : ''
-                        }`
-                      : 'Chưa gửi phiếu báo cáo'}
+                      ? `TT: ${formatNumberVN(actualCount)} · PM: ${formatNumberVN(swCount)}`
+                      : 'Chưa gửi phiếu'}
                   </div>
                 </div>
 
-                <div className="shrink-0 text-right">
+                <div className="shrink-0 mt-1 lg:mt-0">
                   {report ? (
-                    <span className="text-xs font-medium text-emerald-700">Đã gửi</span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        isSelected ? 'text-emerald-200 lg:text-emerald-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      Đã gửi
+                    </span>
                   ) : (
-                    <span className="text-xs text-amber-700">Chờ gửi</span>
+                    <span
+                      className={`text-[11px] ${
+                        isSelected ? 'text-amber-200 lg:text-amber-700' : 'text-amber-700'
+                      }`}
+                    >
+                      Chờ gửi
+                    </span>
                   )}
                 </div>
               </button>
@@ -325,26 +329,26 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       </div>
 
       {/* Right column: Submission Form */}
-      <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 mb-6 border-b border-slate-200">
+      <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-200">
           <div>
-            <div className="text-xs text-slate-500 mb-1">
-              Hệ thống Giáo dục Chất lượng cao Việt Bắc · Phiếu báo cáo cuối ngày
+            <div className="text-xs text-slate-500 mb-0.5">
+              Hệ thống giáo dục Chất lượng cao Việt Bắc · Phiếu báo cáo cuối ngày
             </div>
-            <h1 className="text-xl font-bold text-slate-900">
+            <h1 className="text-lg sm:text-xl font-bold text-slate-900">
               {existingReport
                 ? `Cập nhật báo cáo: Cơ sở ${branches.find((b) => b.branchCode === branchCode)?.branchName || branchCode}`
                 : `Gửi báo cáo cuối ngày: Cơ sở ${branches.find((b) => b.branchCode === branchCode)?.branchName || branchCode}`}
             </h1>
           </div>
           <div className="text-xs text-slate-500 font-mono shrink-0">
-            Ngày báo cáo: {formatDateVN(selectedDate)}
+            Ngày: {formatDateVN(selectedDate)}
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-6">
+        <form onSubmit={handleSubmit} className="space-y-5">
           {/* Row 1: Branch, Date, Manager Name */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 sm:gap-4">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
                 Cơ sở báo cáo
@@ -352,7 +356,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
               <select
                 value={branchCode}
                 onChange={(e) => setBranchCode(e.target.value)}
-                className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                className="min-h-[44px] w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
               >
                 {activeBranches.map((b) => (
                   <option key={b.branchCode} value={b.branchCode}>
@@ -371,7 +375,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 value={selectedDate}
                 onChange={(e) => onDateChange(e.target.value)}
                 required
-                className="w-full text-sm font-mono border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                className="min-h-[44px] w-full text-sm font-mono border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
               />
             </div>
 
@@ -386,87 +390,90 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 maxLength={120}
                 required
                 placeholder="Nhập họ tên quản lý..."
-                className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                className="min-h-[44px] w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
               />
             </div>
           </div>
 
           {/* Row 2: Attendance & Software Student Comparison */}
-          <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-4">
+          <div className="p-3.5 sm:p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-slate-800">
-                1. Số liệu học sinh thực tế & đối soát số lượng trên phần mềm
+                1. Số liệu học sinh thực tế & đối soát trên phần mềm
               </h3>
               <button
                 type="button"
                 onClick={handleSyncSoftwareWithActual}
                 className="text-xs font-medium text-blue-800 hover:underline cursor-pointer"
               >
-                Gán số HS trên phần mềm = Tổng HS thực tế ({formatNumberVN(totalActualStudentsPreview)})
+                Gán số trên phần mềm = Tổng thực tế ({formatNumberVN(totalActualStudentsPreview)})
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Số HS đi học thực tế <span className="text-red-600">*</span>
+                  HS đi học thực tế <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
                   max={50000}
                   value={attendingCount}
                   onChange={(e) => setAttendingCount(e.target.value)}
                   required
-                  placeholder="Ví dụ: 282"
-                  className="w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3.5 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                  placeholder="VD: 282"
+                  className="min-h-[44px] w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Số HS xin nghỉ thực tế <span className="text-red-600">*</span>
+                  HS xin nghỉ <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
                   max={50000}
                   value={absentCount}
                   onChange={(e) => setAbsentCount(e.target.value)}
                   required
-                  placeholder="Ví dụ: 4"
-                  className="w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3.5 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                  placeholder="VD: 4"
+                  className="min-h-[44px] w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
                 />
               </div>
 
-              <div>
+              <div className="col-span-2 sm:col-span-1">
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   Số lượng HS trên phần mềm <span className="text-red-600">*</span>
                 </label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
                   max={50000}
                   value={softwareStudentCount}
                   onChange={(e) => setSoftwareStudentCount(e.target.value)}
                   placeholder={`Mặc định: ${totalActualStudentsPreview}`}
-                  className="w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3.5 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                  className="min-h-[44px] w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
                 />
               </div>
             </div>
 
             {/* Live Comparison Bar */}
-            <div className="pt-3 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
+            <div className="pt-2.5 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600">
                 <span>
-                  Tổng HS thực tế (Đi học + Xin nghỉ):{' '}
+                  Tổng thực tế:{' '}
                   <strong className="font-mono text-slate-900">
                     {formatNumberVN(totalActualStudentsPreview)} HS
                   </strong>
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  Tổng HS trên phần mềm:{' '}
+                  Trên phần mềm:{' '}
                   <strong className="font-mono text-slate-900">
                     {formatNumberVN(parsedSoftwarePreview)} HS
                   </strong>
@@ -476,15 +483,15 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
               <div className="font-mono font-medium">
                 {diffSoftwareVsActual === 0 ? (
                   <span className="text-emerald-700">
-                    Đối soát: Khớp 100% (Chênh lệch: 0 HS)
+                    Đối soát: Khớp 100% (Chênh lệch: 0)
                   </span>
                 ) : diffSoftwareVsActual < 0 ? (
                   <span className="text-amber-800">
-                    Đối soát: Phần mềm thiếu {formatNumberVN(Math.abs(diffSoftwareVsActual))} HS so với thực tế ({diffSoftwareVsActual})
+                    Đối soát: Phần mềm thiếu {formatNumberVN(Math.abs(diffSoftwareVsActual))} HS ({diffSoftwareVsActual})
                   </span>
                 ) : (
                   <span className="text-blue-800">
-                    Đối soát: Phần mềm nhiều hơn thực tế +{formatNumberVN(diffSoftwareVsActual)} HS
+                    Đối soát: Phần mềm nhiều hơn +{formatNumberVN(diffSoftwareVsActual)} HS
                   </span>
                 )}
               </div>
@@ -493,30 +500,29 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
 
           {/* Row 3: Software Deployment & Notes */}
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-slate-800">
-                2. Công việc triển khai phần mềm & Tình hình hoạt động tại cơ sở
+                2. Công việc triển khai phần mềm & Tình hình hoạt động
               </h3>
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs text-slate-500 mr-1">Điền nhanh:</span>
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => handleQuickPreset('normal')}
-                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  className="min-h-[34px] px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Ổn định, khớp phần mềm
+                  Ổn định, khớp PM
                 </button>
                 <button
                   type="button"
                   onClick={() => handleQuickPreset('software-pending')}
-                  className="px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  className="min-h-[34px] px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Đang bổ sung HS lên phần mềm
+                  Đang bổ sung HS lên PM
                 </button>
                 <button
                   type="button"
                   onClick={() => handleQuickPreset('has-issue')}
-                  className="px-2.5 py-1 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  className="min-h-[34px] px-2.5 py-1 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   Có vấn đề cần chỉ đạo
                 </button>
@@ -525,7 +531,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Báo cáo công việc triển khai phần mềm (Đối soát dữ liệu, nhập liệu, điểm danh trên phần mềm)
+                Báo cáo công việc triển khai phần mềm (Đối soát dữ liệu, nhập liệu, điểm danh)
               </label>
               <textarea
                 rows={2}
@@ -533,14 +539,14 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 onChange={(e) => setSoftwareDeploymentNotes(e.target.value)}
                 maxLength={1000}
                 required
-                placeholder="Ví dụ: Đã cập nhật đầy đủ sĩ số và điểm danh trên phần mềm; hoặc giải trình lý do chênh lệch số học sinh..."
+                placeholder="Ví dụ: Đã cập nhật đầy đủ sĩ số và điểm danh trên phần mềm..."
                 className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Tình hình chung / Ghi chú tại cơ sở (Hiển thị ở Mục II bảng tổng hợp)
+                Tình hình chung / Ghi chú tại cơ sở (Mục II bảng tổng hợp)
               </label>
               <textarea
                 rows={2}
@@ -569,16 +575,16 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
             </div>
 
             <div>
-              <div className="flex items-center justify-between mb-1.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-1.5">
                 <label className="block text-xs font-medium text-slate-700">
                   Vấn đề khó khăn / Đề xuất cần BGĐ xử lý, chỉ đạo
                 </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer py-1">
                   <input
                     type="checkbox"
                     checked={hasUrgentIssue}
                     onChange={(e) => setHasUrgentIssue(e.target.checked)}
-                    className="rounded border-slate-300 text-blue-800 focus:ring-blue-800"
+                    className="w-4 h-4 rounded border-slate-300 text-blue-800 focus:ring-blue-800"
                   />
                   <span>Đánh dấu cần Ban lãnh đạo xử lý / chỉ đạo</span>
                 </label>
@@ -589,7 +595,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 onChange={(e) => setIssuesAndProposals(e.target.value)}
                 maxLength={1000}
                 required
-                placeholder="Nhập khó khăn hoặc đề xuất cụ thể (nếu không có, ghi 'Không có khó khăn hoặc đề xuất mới cần xử lý.')..."
+                placeholder="Nhập khó khăn hoặc đề xuất cụ thể..."
                 className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
               />
             </div>
@@ -612,7 +618,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
             <span className="text-xs text-slate-500">
               {existingReport
                 ? 'Phiếu này đã được gửi trước đó. Nhấn lưu để cập nhật số liệu mới nhất.'
@@ -622,7 +628,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
             <button
               type="submit"
               disabled={isSubmitting}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="min-h-[46px] w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               {existingReport ? (
                 <>

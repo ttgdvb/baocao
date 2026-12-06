@@ -40,7 +40,15 @@ import { BranchReportForm } from './components/BranchReportForm';
 import { ExecutiveReportView } from './components/ExecutiveReportView';
 import { BranchDirectoryView } from './components/BranchManagementModal';
 import { ReportHistoryView } from './components/ReportHistoryView';
-import { LogIn, LogOut, Lock } from 'lucide-react';
+import {
+  LogIn,
+  LogOut,
+  Lock,
+  FileText,
+  Send,
+  History,
+  Building2,
+} from 'lucide-react';
 
 type ActiveTab = 'executive' | 'submit' | 'history' | 'branches';
 
@@ -188,11 +196,13 @@ function MainWorkspace() {
   const handleSelectBranchToReport = (branchCode: string) => {
     setPreselectedBranchCode(branchCode);
     setActiveTab('submit');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleSelectDateAndViewReport = (date: string) => {
     setSelectedDate(date);
     setActiveTab('executive');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const activeBranchesCount = branches.filter((b) => b.isActive).length;
@@ -203,17 +213,18 @@ function MainWorkspace() {
   const softwareDiffToday = totalSoftwareToday - totalActualToday;
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* Top Bar Contract: strictly 3 zones separated by gap-8 */}
-      <header className="no-print bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-8">
-        {/* Zone 1: Single text element wordmark */}
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 pb-20 md:pb-0">
+      {/* Top Bar Contract: strictly 3 zones separated by gap-4 sm:gap-8 */}
+      <header className="no-print bg-white border-b border-slate-200 px-3.5 sm:px-6 py-3 sm:py-4 flex items-center justify-between gap-3 sm:gap-8">
+        {/* Zone 1: Single text element wordmark (responsive truncation on 375px screens) */}
         <a
           href="#executive"
           onClick={(e) => {
             e.preventDefault();
             setActiveTab('executive');
           }}
-          className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 truncate max-w-[225px] xs:max-w-[270px] sm:max-w-none shrink-0"
+          title="Hệ thống giáo dục Chất lượng cao Việt Bắc"
         >
           Hệ thống giáo dục Chất lượng cao Việt Bắc
         </a>
@@ -279,174 +290,131 @@ function MainWorkspace() {
         </nav>
 
         {/* Zone 3: 1 primary action */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
           {user ? (
             <button
               type="button"
               onClick={() =>
                 setActiveTab(activeTab === 'submit' ? 'executive' : 'submit')
               }
-              className="px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {activeTab === 'submit' ? 'Xem Báo cáo BGĐ' : 'Gửi báo cáo cơ sở'}
+              {activeTab === 'submit' ? 'Xem Báo cáo' : 'Gửi báo cáo'}
             </button>
           ) : (
             <button
               type="button"
               onClick={handleLogin}
-              className="px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Đăng nhập Quản lý
+              Đăng nhập
             </button>
           )}
         </div>
       </header>
 
-      {/* Mobile navigation strip (always visible so anyone can switch tabs) */}
-      <div className="no-print md:hidden bg-white border-b border-slate-200 px-4 py-2 flex items-center gap-2 overflow-x-auto">
-        <button
-          type="button"
-          onClick={() => setActiveTab('executive')}
-          className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-            activeTab === 'executive'
-              ? 'bg-blue-900 text-white'
-              : 'text-slate-600 bg-slate-100'
-          }`}
-        >
-          Tổng hợp BGĐ
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('submit')}
-          className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-            activeTab === 'submit'
-              ? 'bg-blue-900 text-white'
-              : 'text-slate-600 bg-slate-100'
-          }`}
-        >
-          Gửi báo cáo
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('history')}
-          className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-            activeTab === 'history'
-              ? 'bg-blue-900 text-white'
-              : 'text-slate-600 bg-slate-100'
-          }`}
-        >
-          Lịch sử ngày
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('branches')}
-          className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
-            activeTab === 'branches'
-              ? 'bg-blue-900 text-white'
-              : 'text-slate-600 bg-slate-100'
-          }`}
-        >
-          Danh sách cơ sở
-        </button>
-      </div>
-
       {/* Main Content Area */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-8">
         {!authReady ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
+          <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
             <div className="text-sm text-slate-600">Đang khởi tạo kết nối dữ liệu...</div>
           </div>
         ) : (
-          <div className="space-y-6">
-            {/* Workspace KPI Strip & Account Context (Always accessible, hidden when printing) */}
-            <div className="no-print bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600">
-                <div>
-                  <span className="text-slate-500">Ngày làm việc:</span>{' '}
-                  <span className="font-mono font-semibold text-slate-900">
+          <div className="space-y-4 sm:space-y-6">
+            {/* Workspace KPI Summary Card - Mobile 2x2 grid + Desktop inline strip */}
+            <div className="no-print bg-white border border-slate-200 rounded-xl p-3.5 sm:px-5 sm:py-4 space-y-3">
+              {/* Top row: Date & Account Status */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="text-slate-500">Ngày báo cáo:</span>
+                  <span className="font-mono font-bold text-slate-900 text-sm">
                     {formatDateVN(selectedDate)}
                   </span>
-                </div>
-                <span aria-hidden="true" className="text-slate-300">·</span>
-                <div>
-                  <span className="text-slate-500">Tiến độ nộp phiếu:</span>{' '}
-                  <span className="font-mono font-semibold text-slate-900">
-                    {String(reportsForDate.length).padStart(2, '0')}/{String(activeBranchesCount).padStart(2, '0')} cơ sở
-                  </span>
-                </div>
-                <span aria-hidden="true" className="text-slate-300">·</span>
-                <div>
-                  <span className="text-slate-500">Tổng HS đi học:</span>{' '}
-                  <span className="font-mono font-semibold text-emerald-800">
-                    {formatNumberVN(totalAttendingToday)}
-                  </span>
-                </div>
-                <span aria-hidden="true" className="text-slate-300">·</span>
-                <div>
-                  <span className="text-slate-500">Tổng HS xin nghỉ:</span>{' '}
-                  <span className="font-mono font-semibold text-amber-800">
-                    {formatNumberVN(totalAbsentToday)}
-                  </span>
-                </div>
-                <span aria-hidden="true" className="text-slate-300">·</span>
-                <div>
-                  <span className="text-slate-500">Đối soát phần mềm / Thực tế:</span>{' '}
-                  <span className="font-mono font-semibold text-slate-900">
-                    {formatNumberVN(totalSoftwareToday)} / {formatNumberVN(totalActualToday)} HS
-                  </span>{' '}
-                  {reportsForDate.length > 0 && (
-                    <span
-                      className={`font-mono ${
-                        softwareDiffToday === 0
-                          ? 'text-emerald-700'
-                          : softwareDiffToday > 0
-                          ? 'text-blue-800'
-                          : 'text-amber-800'
-                      }`}
+                  {selectedDate !== getTodayISO() && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDate(getTodayISO())}
+                      className="text-blue-800 hover:underline font-medium cursor-pointer ml-1"
                     >
-                      ({softwareDiffToday === 0 ? 'Khớp' : softwareDiffToday > 0 ? `+${softwareDiffToday}` : softwareDiffToday})
-                    </span>
+                      (Về hôm nay)
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2.5 text-xs">
+                  {user ? (
+                    <>
+                      <span className="text-slate-600 truncate max-w-[140px] sm:max-w-[200px]" title={user.email || ''}>
+                        {user.displayName || user.email}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                      <button
+                        type="button"
+                        onClick={handleLogout}
+                        className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Thoát</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-slate-500 hidden sm:inline">Xem công khai</span>
+                      <button
+                        type="button"
+                        onClick={handleLogin}
+                        className="inline-flex items-center gap-1 font-medium text-blue-900 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <LogIn className="w-3.5 h-3.5" />
+                        <span>Đăng nhập Quản lý</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
 
-              <div className="flex items-center justify-between md:justify-end gap-4 pt-2 md:pt-0 border-t md:border-t-0 border-slate-100">
-                <div className="flex items-center gap-2 text-xs text-slate-600">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedDate(getTodayISO())}
-                    className="text-blue-800 hover:underline font-medium cursor-pointer"
-                  >
-                    Hôm nay ({formatDateVN(getTodayISO())})
-                  </button>
-                  <span aria-hidden="true">·</span>
-                  {user ? (
-                    <span className="truncate max-w-[160px]" title={user.email || ''}>
-                      {user.displayName || user.email}
-                    </span>
-                  ) : (
-                    <span className="text-slate-500">Chế độ xem công khai (Chưa đăng nhập)</span>
-                  )}
+              {/* Bottom row: 2x2 Grid on Mobile, 4-col on Desktop */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
+                <div className="bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
+                  <div className="text-[11px] text-slate-500">Số phiếu đã gửi</div>
+                  <div className="font-mono font-bold text-sm sm:text-base text-slate-900 mt-0.5">
+                    {String(reportsForDate.length).padStart(2, '0')}/{String(activeBranchesCount).padStart(2, '0')} cơ sở
+                  </div>
                 </div>
-                {user ? (
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-slate-900 cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Đăng xuất</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleLogin}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-900 hover:underline cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <LogIn className="w-3.5 h-3.5" />
-                    <span>Đăng nhập</span>
-                  </button>
-                )}
+
+                <div className="bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
+                  <div className="text-[11px] text-slate-500">HS đi học thực tế</div>
+                  <div className="font-mono font-bold text-sm sm:text-base text-emerald-800 mt-0.5">
+                    {formatNumberVN(totalAttendingToday)}
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
+                  <div className="text-[11px] text-slate-500">HS xin nghỉ</div>
+                  <div className="font-mono font-bold text-sm sm:text-base text-amber-800 mt-0.5">
+                    {formatNumberVN(totalAbsentToday)}
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
+                  <div className="text-[11px] text-slate-500">Phần mềm / Thực tế</div>
+                  <div className="font-mono font-bold text-sm sm:text-base text-slate-900 mt-0.5 truncate">
+                    {formatNumberVN(totalSoftwareToday)}/{formatNumberVN(totalActualToday)}{' '}
+                    {reportsForDate.length > 0 && (
+                      <span
+                        className={`text-xs font-normal ${
+                          softwareDiffToday === 0
+                            ? 'text-emerald-700'
+                            : softwareDiffToday > 0
+                            ? 'text-blue-800'
+                            : 'text-amber-800'
+                        }`}
+                      >
+                        ({softwareDiffToday === 0 ? 'Khớp' : softwareDiffToday > 0 ? `+${softwareDiffToday}` : softwareDiffToday})
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -458,7 +426,7 @@ function MainWorkspace() {
 
             {/* Active View Content */}
             {loadingReports && reportsForDate.length === 0 ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-12 text-center text-sm text-slate-500">
+              <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
                 Đang tải dữ liệu báo cáo ngày {formatDateVN(selectedDate)}...
               </div>
             ) : activeTab === 'executive' ? (
@@ -488,21 +456,21 @@ function MainWorkspace() {
                   preselectedBranchCode={preselectedBranchCode}
                 />
               ) : (
-                <div className="bg-white border border-slate-200 rounded-xl p-8 max-w-2xl mx-auto text-center space-y-4">
-                  <div className="w-10 h-10 rounded-full bg-blue-50 text-blue-900 flex items-center justify-center mx-auto">
+                <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 max-w-2xl mx-auto text-center space-y-4">
+                  <div className="w-11 h-11 rounded-full bg-blue-50 text-blue-900 flex items-center justify-center mx-auto">
                     <Lock className="w-5 h-5" />
                   </div>
-                  <h2 className="text-lg font-bold text-slate-900">
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900">
                     Đăng nhập để gửi hoặc cập nhật báo cáo cơ sở
                   </h2>
-                  <p className="text-sm text-slate-600 leading-relaxed">
+                  <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
                     Bạn có thể xem tự do <strong>Lịch sử ngày</strong> và <strong>Báo cáo Tổng hợp BGĐ</strong> mà không cần đăng nhập. Để gửi phiếu báo cáo cuối ngày của cơ sở lên hệ thống, vui lòng đăng nhập bằng tài khoản Google của Quản lý cơ sở.
                   </p>
-                  <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+                  <div className="pt-2 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
                     <button
                       type="button"
                       onClick={handleLogin}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
+                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
                     >
                       <LogIn className="w-4 h-4" />
                       <span>Đăng nhập bằng Google</span>
@@ -510,7 +478,7 @@ function MainWorkspace() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('history')}
-                      className="px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                      className="min-h-[44px] px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
                     >
                       Xem lịch sử báo cáo (Không cần đăng nhập)
                     </button>
@@ -520,8 +488,8 @@ function MainWorkspace() {
             ) : user ? (
               <BranchDirectoryView user={user} branches={branches} />
             ) : (
-              <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
                   <div>
                     <h2 className="text-base font-bold text-slate-900">
                       Danh sách cơ sở thuộc Hệ thống giáo dục Chất lượng cao Việt Bắc
@@ -533,44 +501,35 @@ function MainWorkspace() {
                   <button
                     type="button"
                     onClick={handleLogin}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <LogIn className="w-3.5 h-3.5" />
-                    <span>Đăng nhập để quản lý cơ sở</span>
+                    <span>Đăng nhập quản lý cơ sở</span>
                   </button>
                 </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
-                        <th className="py-2.5 px-3 w-16">Thứ tự</th>
-                        <th className="py-2.5 px-3">Tên cơ sở</th>
-                        <th className="py-2.5 px-3">Mã định danh</th>
-                        <th className="py-2.5 px-3">Đơn vị / Quản lý phụ trách</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-sm">
-                      {[...branches]
-                        .sort((a, b) => a.sortOrder - b.sortOrder)
-                        .map((branch) => (
-                          <tr key={branch.branchCode} className="hover:bg-slate-50">
-                            <td className="py-2.5 px-3 font-mono text-xs text-slate-500">
-                              {String(branch.sortOrder).padStart(2, '0')}
-                            </td>
-                            <td className="py-2.5 px-3 font-medium text-slate-900">
-                              {branch.branchName}
-                            </td>
-                            <td className="py-2.5 px-3 font-mono text-xs text-slate-500">
-                              {branch.branchCode}
-                            </td>
-                            <td className="py-2.5 px-3 text-xs text-slate-600">
-                              {branch.managerName}
-                            </td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {[...branches]
+                    .sort((a, b) => a.sortOrder - b.sortOrder)
+                    .map((branch) => (
+                      <div
+                        key={branch.branchCode}
+                        className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/60 flex flex-col justify-between"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between text-xs text-slate-500 font-mono mb-1">
+                            <span>Cơ sở #{String(branch.sortOrder).padStart(2, '0')}</span>
+                            <span>{branch.branchCode}</span>
+                          </div>
+                          <div className="text-sm font-bold text-slate-900">
+                            {branch.branchName}
+                          </div>
+                        </div>
+                        <div className="text-xs text-slate-600 mt-2 pt-2 border-t border-slate-200/70">
+                          {branch.managerName}
+                        </div>
+                      </div>
+                    ))}
                 </div>
               </div>
             )}
@@ -578,8 +537,86 @@ function MainWorkspace() {
         )}
       </main>
 
+      {/* Fixed Mobile Bottom Navigation Bar (Natural Thumb Zone, 56px height <= 15% mobile viewport cap) */}
+      <nav
+        aria-label="Điều hướng di động"
+        className="no-print md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 items-center h-14 px-1"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('executive');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          className={`flex flex-col items-center justify-center h-full transition-colors cursor-pointer ${
+            activeTab === 'executive'
+              ? 'text-blue-900 font-semibold'
+              : 'text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <FileText className="w-5 h-5" />
+          <span className="text-[11px] tracking-tight mt-0.5 whitespace-nowrap">
+            Tổng hợp
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('submit');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          className={`flex flex-col items-center justify-center h-full transition-colors cursor-pointer ${
+            activeTab === 'submit'
+              ? 'text-blue-900 font-semibold'
+              : 'text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <Send className="w-5 h-5" />
+          <span className="text-[11px] tracking-tight mt-0.5 whitespace-nowrap">
+            Gửi báo cáo
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('history');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          className={`flex flex-col items-center justify-center h-full transition-colors cursor-pointer ${
+            activeTab === 'history'
+              ? 'text-blue-900 font-semibold'
+              : 'text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <History className="w-5 h-5" />
+          <span className="text-[11px] tracking-tight mt-0.5 whitespace-nowrap">
+            Lịch sử
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveTab('branches');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          className={`flex flex-col items-center justify-center h-full transition-colors cursor-pointer ${
+            activeTab === 'branches'
+              ? 'text-blue-900 font-semibold'
+              : 'text-slate-500 hover:text-slate-900'
+          }`}
+        >
+          <Building2 className="w-5 h-5" />
+          <span className="text-[11px] tracking-tight mt-0.5 whitespace-nowrap">
+            Cơ sở
+          </span>
+        </button>
+      </nav>
+
       {/* Clean Footer */}
-      <footer className="no-print border-t border-slate-200 bg-white px-6 py-4 text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2">
+      <footer className="no-print border-t border-slate-200 bg-white px-4 sm:px-6 py-4 text-xs text-slate-500 flex flex-col sm:flex-row items-center justify-between gap-2 text-center sm:text-left">
         <div>
           Hệ thống giáo dục Chất lượng cao Việt Bắc · Cổng Báo cáo Hoạt động Cơ sở
         </div>
