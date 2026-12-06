@@ -196,11 +196,15 @@ export async function saveAdminIntegrationConfig(input: {
   const data = await parseApiJson<{
     ok: boolean;
     status: IntegrationConfigStatus;
+    adminToken?: string;
     message: string;
     error?: string;
   }>(res, 'Không thể lưu cấu hình kết nối');
   if (!res.ok) {
     throw new Error(data?.error || 'Không thể lưu cấu hình kết nối.');
+  }
+  if (data?.adminToken) {
+    setSavedAdminToken(data.adminToken);
   }
   return data;
 }
@@ -222,12 +226,17 @@ export async function testAdminIntegrationConnection(input?: {
     headers,
     body: JSON.stringify(input || {}),
   });
-  return parseApiJson<{
+  const data = await parseApiJson<{
     ok: boolean;
     status: IntegrationConfigStatus;
+    adminToken?: string;
     branchesCount?: number;
     message: string;
   }>(res, 'Không thể kiểm tra kết nối');
+  if (data?.adminToken) {
+    setSavedAdminToken(data.adminToken);
+  }
+  return data;
 }
 
 export async function fetchAdminRemoteBranches(

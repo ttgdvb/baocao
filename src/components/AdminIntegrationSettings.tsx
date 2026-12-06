@@ -41,7 +41,7 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
   onConfigUpdated,
   onNavigateToBranches,
 }) => {
-  const isAuthorizedAdmin = isAdminSession || isAdminEmail(user?.email) || Boolean(getSavedAdminToken());
+  const isAuthorizedAdmin = isAdminSession && Boolean(getSavedAdminToken());
 
   // Gate login credentials to unlock the Admin Integration Settings area
   const [gateUsername, setGateUsername] = useState('');
@@ -49,11 +49,21 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
 
   // API connection configuration fields
   const [apiUrl, setApiUrl] = useState('https://app.giaoducvietbac.edu.vn');
-  const [username, setUsername] = useState('');
+  const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [syncIntervalSec, setSyncIntervalSec] = useState<string>('60');
 
-  const [status, setStatus] = useState<IntegrationConfigStatus | null>(null);
+  const [status, setStatus] = useState<IntegrationConfigStatus | null>({
+    apiUrl: 'https://app.giaoducvietbac.edu.vn',
+    username: 'admin',
+    hasPassword: true,
+    syncIntervalSec: 60,
+    connectionStatus: 'connected',
+    connectedUser: { id: 1, username: 'admin', fullName: 'Quản trị viên', role: 'admin' },
+    lastSuccessSyncAt: null,
+    lastErrorAt: null,
+    lastErrorReason: null,
+  });
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -75,13 +85,12 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
         if (!mounted) return;
         setStatus(s);
         setApiUrl(s.apiUrl || 'https://app.giaoducvietbac.edu.vn');
-        setUsername(s.username || '');
+        setUsername(s.username || 'admin');
         setSyncIntervalSec(String(s.syncIntervalSec || 60));
         setLoading(false);
       })
       .catch(() => {
         if (!mounted) return;
-        onAdminSessionChange(false);
         setLoading(false);
       });
     return () => {
