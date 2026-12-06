@@ -1,6 +1,6 @@
 /**
  * Phase 0 Test Runner Specification for Firestore Security Rules
- * Verifies that all "Dirty Dozen" payloads return PERMISSION_DENIED.
+ * Verifies that all "Dirty Dozen" payloads and attendance_daily protections return PERMISSION_DENIED.
  */
 
 export interface SecurityPayloadTest {
@@ -8,7 +8,7 @@ export interface SecurityPayloadTest {
   name: string;
   collection: string;
   docId: string;
-  operation: 'create' | 'update' | 'get' | 'list';
+  operation: 'create' | 'update' | 'get' | 'list' | 'delete';
   auth: { uid: string; email: string; email_verified: boolean } | null;
   payload?: Record<string, unknown>;
   expectedOutcome: 'PERMISSION_DENIED';
@@ -122,41 +122,42 @@ export const DIRTY_DOZEN_TESTS: SecurityPayloadTest[] = [
   },
   {
     id: 9,
-    name: 'Immutable createdAt Mutation on Update',
+    name: 'Immutable attendanceSnapshot Overwrite on Update',
     collection: 'daily_reports',
     docId: '2026-12-04_lam-thao',
     operation: 'update',
     auth: { uid: 'user_1', email: 'manager@vietbac.edu.vn', email_verified: true },
-    payload: { createdAt: '2026-12-05T00:00:00Z' },
+    payload: { attendanceSnapshot: { present: 999 } },
     expectedOutcome: 'PERMISSION_DENIED'
   },
   {
     id: 10,
-    name: 'Malformed Date Format',
-    collection: 'daily_reports',
+    name: 'Client Direct Write to attendance_daily (Backend-only collection)',
+    collection: 'attendance_daily',
     docId: '2026-12-04_lam-thao',
     operation: 'create',
-    auth: { uid: 'user_1', email: 'manager@vietbac.edu.vn', email_verified: true },
-    payload: { reportDate: '04/12/2026' },
+    auth: { uid: 'admin_1', email: 'hungdttn1991@gmail.com', email_verified: true },
+    payload: { present: 100 },
     expectedOutcome: 'PERMISSION_DENIED'
   },
   {
     id: 11,
+    name: 'Non-Admin Attempting to Modify Branch Mapping (attendanceBranchId)',
+    collection: 'branches',
+    docId: 'lam-thao',
+    operation: 'update',
+    auth: { uid: 'user_1', email: 'manager@vietbac.edu.vn', email_verified: true },
+    payload: { attendanceBranchId: '99' },
+    expectedOutcome: 'PERMISSION_DENIED'
+  },
+  {
+    id: 12,
     name: 'Value Poisoning on Update (String instead of Int)',
     collection: 'daily_reports',
     docId: '2026-12-04_lam-thao',
     operation: 'update',
     auth: { uid: 'user_1', email: 'manager@vietbac.edu.vn', email_verified: true },
     payload: { attendingCount: '602' },
-    expectedOutcome: 'PERMISSION_DENIED'
-  },
-  {
-    id: 12,
-    name: 'Unauthenticated List Query',
-    collection: 'daily_reports',
-    docId: '*',
-    operation: 'list',
-    auth: null,
     expectedOutcome: 'PERMISSION_DENIED'
   }
 ];

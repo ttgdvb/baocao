@@ -34,6 +34,80 @@ service cloud.firestore {
       );
     }
 
+    function isAuthorizedForBranch(branchCode) {
+      return isAdmin() || (
+        isVerifiedUser() && (
+          !exists(/databases/$(database)/documents/branches/$(branchCode)) ||
+          !('managerEmail' in get(/databases/$(database)/documents/branches/$(branchCode)).data) ||
+          get(/databases/$(database)/documents/branches/$(branchCode)).data.managerEmail == '' ||
+          get(/databases/$(database)/documents/branches/$(branchCode)).data.managerEmail == request.auth.token.email
+        )
+      );
+    }
+
+    function isValidAttendanceSnapshot(snap) {
+      return snap is map &&
+        snap.keys().hasAll([
+          'attendanceBranchId',
+          'present',
+          'makeup',
+          'totalAttending',
+          'absent',
+          'excusedAbsent',
+          'unreachable',
+          'supplementary',
+          'unmarkedCount',
+          'totalRecorded',
+          'dueSessions',
+          'markedSessions',
+          'partialSessions',
+          'missedSessions',
+          'upcomingSessions',
+          'syncStatus',
+          'syncedAt'
+        ]) &&
+        snap.keys().hasOnly([
+          'attendanceBranchId',
+          'present',
+          'makeup',
+          'totalAttending',
+          'absent',
+          'excusedAbsent',
+          'unreachable',
+          'supplementary',
+          'unmarkedCount',
+          'totalRecorded',
+          'dueSessions',
+          'markedSessions',
+          'partialSessions',
+          'missedSessions',
+          'upcomingSessions',
+          'syncStatus',
+          'syncedAt',
+          'signature'
+        ]) &&
+        snap.attendanceBranchId is string &&
+        snap.attendanceBranchId.size() >= 1 &&
+        snap.attendanceBranchId.size() <= 64 &&
+        snap.present is int && snap.present >= 0 && snap.present <= 100000 &&
+        snap.makeup is int && snap.makeup >= 0 && snap.makeup <= 100000 &&
+        snap.totalAttending is int && snap.totalAttending >= 0 && snap.totalAttending <= 200000 &&
+        snap.absent is int && snap.absent >= 0 && snap.absent <= 100000 &&
+        snap.excusedAbsent is int && snap.excusedAbsent >= 0 && snap.excusedAbsent <= 100000 &&
+        snap.unreachable is int && snap.unreachable >= 0 && snap.unreachable <= 100000 &&
+        snap.supplementary is int && snap.supplementary >= 0 && snap.supplementary <= 100000 &&
+        snap.unmarkedCount is int && snap.unmarkedCount >= 0 && snap.unmarkedCount <= 100000 &&
+        snap.totalRecorded is int && snap.totalRecorded >= 0 && snap.totalRecorded <= 300000 &&
+        snap.dueSessions is int && snap.dueSessions >= 0 && snap.dueSessions <= 10000 &&
+        snap.markedSessions is int && snap.markedSessions >= 0 && snap.markedSessions <= 10000 &&
+        snap.partialSessions is int && snap.partialSessions >= 0 && snap.partialSessions <= 10000 &&
+        snap.missedSessions is int && snap.missedSessions >= 0 && snap.missedSessions <= 10000 &&
+        snap.upcomingSessions is int && snap.upcomingSessions >= 0 && snap.upcomingSessions <= 10000 &&
+        snap.syncStatus is string && snap.syncStatus.size() >= 1 && snap.syncStatus.size() <= 30 &&
+        snap.syncedAt is string && snap.syncedAt.size() >= 10 && snap.syncedAt.size() <= 40 &&
+        (!('signature' in snap) || (snap.signature is string && snap.signature.size() >= 16 && snap.signature.size() <= 128));
+    }
+
     // 3. Entity Validation Blueprints
     function isValidDailyReport(data) {
       return data.keys().hasAll([
@@ -59,6 +133,9 @@ service cloud.firestore {
         'absentCount',
         'softwareStudentCount',
         'softwareDeploymentNotes',
+        'discrepancyReason',
+        'remediationPlan',
+        'attendanceSnapshot',
         'generalNotes',
         'teacherWorkNotes',
         'issuesAndProposals',
@@ -84,8 +161,11 @@ service cloud.firestore {
       data.absentCount is int &&
       data.absentCount >= 0 &&
       data.absentCount <= 50000 &&
-      (!('softwareStudentCount' in data) || (data.softwareStudentCount is int && data.softwareStudentCount >= 0 && data.softwareStudentCount <= 50000)) &&
+      (!('softwareStudentCount' in data) || (data.softwareStudentCount is int && data.softwareStudentCount >= 0 && data.softwareStudentCount <= 300000)) &&
       (!('softwareDeploymentNotes' in data) || (data.softwareDeploymentNotes is string && data.softwareDeploymentNotes.size() >= 1 && data.softwareDeploymentNotes.size() <= 1000)) &&
+      (!('discrepancyReason' in data) || (data.discrepancyReason is string && data.discrepancyReason.size() >= 1 && data.discrepancyReason.size() <= 1000)) &&
+      (!('remediationPlan' in data) || (data.remediationPlan is string && data.remediationPlan.size() >= 1 && data.remediationPlan.size() <= 1000)) &&
+      (!('attendanceSnapshot' in data) || isValidAttendanceSnapshot(data.attendanceSnapshot)) &&
       data.generalNotes is string &&
       data.generalNotes.size() >= 1 &&
       data.generalNotes.size() <= 1000 &&
@@ -122,6 +202,9 @@ service cloud.firestore {
         'branchCode',
         'branchName',
         'managerName',
+        'managerEmail',
+        'attendanceBranchId',
+        'attendanceBranchName',
         'sortOrder',
         'isActive',
         'authorUid',
@@ -138,6 +221,9 @@ service cloud.firestore {
       data.managerName is string &&
       data.managerName.size() >= 1 &&
       data.managerName.size() <= 120 &&
+      (!('managerEmail' in data) || (data.managerEmail is string && data.managerEmail.size() >= 0 && data.managerEmail.size() <= 150)) &&
+      (!('attendanceBranchId' in data) || (data.attendanceBranchId is string && data.attendanceBranchId.size() >= 0 && data.attendanceBranchId.size() <= 64)) &&
+      (!('attendanceBranchName' in data) || (data.attendanceBranchName is string && data.attendanceBranchName.size() >= 0 && data.attendanceBranchName.size() <= 120)) &&
       data.sortOrder is int &&
       data.sortOrder >= 0 &&
       data.sortOrder <= 1000 &&
@@ -159,7 +245,8 @@ service cloud.firestore {
         isValidId(reportId) &&
         isValidDailyReport(incoming()) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        isAuthorizedForBranch(incoming().branchCode);
 
       allow update: if isVerifiedUser() &&
         isValidId(reportId) &&
@@ -167,16 +254,21 @@ service cloud.firestore {
         incoming().reportDate == existing().reportDate &&
         incoming().branchCode == existing().branchCode &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
+        incoming().updatedAt == request.time &&
+        (!('attendanceSnapshot' in existing()) || incoming().attendanceSnapshot == existing().attendanceSnapshot) && (
           isAdmin() ||
           (
             existing().authorUid == request.auth.uid &&
+            isAuthorizedForBranch(existing().branchCode) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'branchName',
               'attendingCount',
               'absentCount',
               'softwareStudentCount',
               'softwareDeploymentNotes',
+              'discrepancyReason',
+              'remediationPlan',
+              'attendanceSnapshot',
               'generalNotes',
               'teacherWorkNotes',
               'issuesAndProposals',
@@ -198,32 +290,39 @@ service cloud.firestore {
       allow get: if isValidId(branchId);
       allow list: if resource.data.sortOrder >= 0;
 
-      allow create: if isVerifiedUser() &&
+      // Only Admin can create, link, or update branch configurations
+      allow create: if isAdmin() &&
         isValidId(branchId) &&
         isValidBranchConfig(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser() &&
+      allow update: if isAdmin() &&
         isValidId(branchId) &&
         isValidBranchConfig(incoming()) &&
         incoming().branchCode == existing().branchCode &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            existing().authorUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'branchName',
-              'managerName',
-              'sortOrder',
-              'isActive',
-              'updatedAt'
-            ])
-          )
-        );
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'branchName',
+          'managerName',
+          'managerEmail',
+          'attendanceBranchId',
+          'attendanceBranchName',
+          'sortOrder',
+          'isActive',
+          'authorUid',
+          'updatedAt'
+        ]);
 
       allow delete: if isAdmin() && isValidId(branchId);
+    }
+
+    // Only backend (Firebase Admin SDK) can write to attendance_daily; client writes are strictly denied
+    match /attendance_daily/{recordId} {
+      allow get: if isValidId(recordId);
+      allow list: if resource.data.present >= 0;
+      allow create, update, delete: if false;
     }
 
     match /admins/{adminId} {

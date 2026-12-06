@@ -3,14 +3,21 @@ import { User } from 'firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  AttendanceDailyRecord,
+  AttendanceSnapshot,
   BranchConfig,
   DailyReport,
+  ReconciliationEvaluation,
   SAMPLE_REPORTS_DATA,
+  evaluateReconciliation,
+  formatDateTimeVN,
   formatDateVN,
   formatNumberVN,
+  formatSignedDiffVN,
   getActualTotalStudents,
   getSoftwareStudentCount,
   getTodayISO,
+  hasAttendanceChangedSinceSnapshot,
 } from '../types';
 import {
   Printer,
@@ -20,6 +27,9 @@ import {
   Edit3,
   PlusCircle,
   Download,
+  RefreshCw,
+  AlertTriangle,
+  History,
 } from 'lucide-react';
 
 interface ExecutiveReportViewProps {
@@ -28,8 +38,29 @@ interface ExecutiveReportViewProps {
   onDateChange: (date: string) => void;
   branches: BranchConfig[];
   reportsForDate: DailyReport[];
+  attendanceByBranch: Record<string, AttendanceDailyRecord>;
+  isSyncingAll: boolean;
+  onManualRefreshAttendance: () => void;
   onSelectBranchToReport: (branchCode: string) => void;
   onRequestLogin?: () => void;
+}
+
+type ExecutiveFilterMode =
+  | 'all'
+  | 'discrepancy'
+  | 'incomplete_attendance'
+  | 'unsubmitted'
+  | 'sync_error';
+
+interface BranchReconciliationRow {
+  branch: BranchConfig;
+  report: DailyReport | null;
+  liveRecord: AttendanceDailyRecord | null;
+  snapshot: AttendanceSnapshot | null;
+  effectiveSoftware: AttendanceSnapshot | null;
+  legacySoftwareTotal: number | null;
+  evaluation: ReconciliationEvaluation;
+  snapshotDiverged: boolean;
 }
 
 export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
@@ -38,12 +69,16 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   onDateChange,
   branches,
   reportsForDate,
+  attendanceByBranch,
+  isSyncingAll,
+  onManualRefreshAttendance,
   onSelectBranchToReport,
   onRequestLogin,
 }) => {
   const [copied, setCopied] = useState(false);
   const [isSeeding, setIsSeeding] = useState(false);
-  const [filterMode, setFilterMode] = useState<'submitted_only' | 'all_branches'>('all_branches');
+  const [filterMode, setFilterMode] = useState<ExecutiveFilterMode>('all');
+  const [viewSnapshotMode, setViewSnapshotMode] = useState<'snapshot' | 'latest'>('snapshot');
 
   const activeBranches = [...branches]
     .filter((b) => b.isActive)
@@ -63,6 +98,97 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     }
   });
 
+  // Build comprehensive reconciliation row per active branch (even if unsubmitted!)
+  const allRows: BranchReconciliationRow[] = activeBranches.map((branch) => {
+    const report = reportsForDate.find((r) => r.branchCode === branch.branchCode) || null;
+    const liveRecord = attendanceByBranch[branch.branchCode] || null;
+    const snapshot = report?.attendanceSnapshot || null;
+    const snapshotDiverged = hasAttendanceChangedSinceSnapshot(snapshot, liveRecord);
+
+    // Choose whether to display snapshot at submission time or latest live metrics when viewing
+    const chosenMetrics: AttendanceSnapshot | null =
+      viewSnapshotMode === 'latest' && liveRecord
+        ? liveRecord
+        : snapshot || liveRecord || null;
+
+    const evaluation = evaluateReconciliation({
+      actualAttending: report ? report.attendingCount : null,
+      actualAbsent: report ? report.absentCount : null,
+      branch,
+      liveAttendance: liveRecord,
+      savedSnapshot: viewSnapshotMode === 'latest' && liveRecord ? null : snapshot,
+      connectionError: Boolean(liveRecord?.syncStatus === 'error' && !chosenMetrics),
+    });
+
+    const legacySoftwareTotal =
+      !chosenMetrics && report && typeof report.softwareStudentCount === 'number'
+        ? report.softwareStudentCount
+        : null;
+
+    return {
+      branch,
+      report,
+      liveRecord,
+      snapshot,
+      effectiveSoftware: chosenMetrics,
+      legacySoftwareTotal,
+      evaluation,
+      snapshotDiverged,
+    };
+  });
+
+  // Apply filter tabs (Section 7)
+  const filteredRows = allRows.filter((row) => {
+    if (filterMode === 'all') return true;
+    if (filterMode === 'unsubmitted') return !row.report;
+    if (filterMode === 'discrepancy') {
+      if (row.evaluation.status === 'mismatched') return true;
+      if (
+        !row.effectiveSoftware &&
+        row.report &&
+        row.legacySoftwareTotal !== null &&
+        row.legacySoftwareTotal !== getActualTotalStudents(row.report)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (filterMode === 'incomplete_attendance') {
+      return Boolean(row.effectiveSoftware && row.effectiveSoftware.unmarkedCount > 0);
+    }
+    if (filterMode === 'sync_error') {
+      return (
+        row.evaluation.status === 'connection_error' ||
+        row.evaluation.status === 'unlinked' ||
+        Boolean(row.liveRecord?.isStale) ||
+        row.liveRecord?.syncStatus === 'error'
+      );
+    }
+    return true;
+  });
+
+  const countDiscrepancy = allRows.filter(
+    (r) =>
+      r.evaluation.status === 'mismatched' ||
+      (!r.effectiveSoftware &&
+        r.report &&
+        r.legacySoftwareTotal !== null &&
+        r.legacySoftwareTotal !== getActualTotalStudents(r.report))
+  ).length;
+  const countIncomplete = allRows.filter(
+    (r) => r.effectiveSoftware && r.effectiveSoftware.unmarkedCount > 0
+  ).length;
+  const countUnsubmitted = allRows.filter((r) => !r.report).length;
+  const countSyncError = allRows.filter(
+    (r) =>
+      r.evaluation.status === 'connection_error' ||
+      r.evaluation.status === 'unlinked' ||
+      Boolean(r.liveRecord?.isStale) ||
+      r.liveRecord?.syncStatus === 'error'
+  ).length;
+  const anyDivergedRow = allRows.some((r) => r.snapshotDiverged);
+
+  // System-wide totals across all rows
   const totalReportsCount = orderedSubmittedReports.length;
   const totalAttending = orderedSubmittedReports.reduce((sum, r) => sum + r.attendingCount, 0);
   const totalAbsent = orderedSubmittedReports.reduce((sum, r) => sum + r.absentCount, 0);
@@ -70,74 +196,121 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     (sum, r) => sum + getActualTotalStudents(r),
     0
   );
-  const totalSoftwareStudents = orderedSubmittedReports.reduce(
-    (sum, r) => sum + getSoftwareStudentCount(r),
-    0
-  );
+
+  // Software totals across branches that have software metrics (or legacy softwareStudentCount)
+  let sumSwPresent = 0;
+  let sumSwMakeup = 0;
+  let sumSwAttending = 0;
+  let sumSwAbsent = 0;
+  let sumSwUnmarked = 0;
+  let hasAnyRichSoftwareMetrics = false;
+
+  for (const row of allRows) {
+    if (row.effectiveSoftware) {
+      hasAnyRichSoftwareMetrics = true;
+      sumSwPresent += row.effectiveSoftware.present;
+      sumSwMakeup += row.effectiveSoftware.makeup;
+      sumSwAttending += row.effectiveSoftware.totalAttending;
+      sumSwAbsent += row.effectiveSoftware.absent;
+      sumSwUnmarked += row.effectiveSoftware.unmarkedCount;
+    }
+  }
+
+  const totalSoftwareStudents = hasAnyRichSoftwareMetrics
+    ? sumSwAttending + sumSwAbsent
+    : orderedSubmittedReports.reduce((sum, r) => sum + getSoftwareStudentCount(r), 0);
+
   const totalSoftwareDiff = totalSoftwareStudents - totalActualStudents;
+  const totalAttendingDiff = hasAnyRichSoftwareMetrics ? totalAttending - sumSwAttending : null;
+  const totalAbsentDiff = hasAnyRichSoftwareMetrics ? totalAbsent - sumSwAbsent : null;
 
   const formattedDate = formatDateVN(selectedDate);
   const paddedReportCount = String(totalReportsCount).padStart(2, '0');
 
-  // Identify highest attending branch
   const highestAttendingReport =
     orderedSubmittedReports.length > 0
       ? [...orderedSubmittedReports].sort((a, b) => b.attendingCount - a.attendingCount)[0]
       : null;
 
-  // Branches with discrepancy between actual total students and software student count
-  const discrepancyReports = orderedSubmittedReports.filter(
-    (r) => getSoftwareStudentCount(r) !== getActualTotalStudents(r)
+  const discrepancyRows = allRows.filter(
+    (r) =>
+      r.report &&
+      (r.evaluation.status === 'mismatched' ||
+        (!r.effectiveSoftware &&
+          r.legacySoftwareTotal !== null &&
+          r.legacySoftwareTotal !== getActualTotalStudents(r.report)))
   );
 
-  // Synthesize Section III: TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH
   const buildSoftwareSectionText = (): string => {
-    if (orderedSubmittedReports.length === 0) {
+    if (orderedSubmittedReports.length === 0 && !hasAnyRichSoftwareMetrics) {
       return `Chưa có số liệu đối soát triển khai phần mềm trong ngày ${formattedDate}.`;
     }
 
-    const syncRate =
-      totalActualStudents > 0
-        ? ((totalSoftwareStudents / totalActualStudents) * 100).toFixed(1)
-        : '100.0';
-
-    if (discrepancyReports.length === 0) {
-      return `Trong ngày ${formattedDate}, tổng số học sinh thực tế tại ${paddedReportCount} cơ sở (bao gồm đi học và xin nghỉ) là ${formatNumberVN(
+    if (discrepancyRows.length === 0 && countIncomplete === 0) {
+      return `Trong ngày ${formattedDate}, tổng số học sinh thực tế tại ${paddedReportCount} cơ sở đã gửi báo cáo là ${formatNumberVN(
         totalActualStudents
-      )} học sinh, số lượng học sinh ghi nhận trên phần mềm là ${formatNumberVN(
+      )} học sinh, số lượng ghi nhận trên phần mềm là ${formatNumberVN(
         totalSoftwareStudents
-      )} học sinh (đạt tỷ lệ đồng bộ 100%, chênh lệch 0 học sinh). Các cơ sở đã thực hiện cập nhật đầy đủ sĩ số và điểm danh trên phần mềm theo đúng quy định.`;
+      )} lượt học sinh${
+        hasAnyRichSoftwareMetrics
+          ? ` (Học chính C: ${formatNumberVN(sumSwPresent)}, Học bù B: ${formatNumberVN(
+              sumSwMakeup
+            )}, Nghỉ: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatNumberVN(
+              sumSwUnmarked
+            )})`
+          : ''
+      }. Các cơ sở đã thực hiện cập nhật đầy đủ sĩ số và điểm danh trên phần mềm theo đúng quy định.`;
     }
 
-    const detailDiffs = discrepancyReports
-      .map((r) => {
+    const detailDiffs = discrepancyRows
+      .map((row) => {
+        const r = row.report!;
+        if (row.effectiveSoftware) {
+          const attDiff = formatSignedDiffVN(row.evaluation.attendingDiff);
+          const absDiff = formatSignedDiffVN(row.evaluation.absentDiff);
+          const reason = r.discrepancyReason || r.softwareDeploymentNotes || 'Đang rà soát';
+          return `${r.branchName} (Đi học TT ${formatNumberVN(r.attendingCount)} vs PM ${formatNumberVN(
+            row.effectiveSoftware.totalAttending
+          )} [${attDiff}], Nghỉ TT ${formatNumberVN(r.absentCount)} vs PM ${formatNumberVN(
+            row.effectiveSoftware.absent
+          )} [${absDiff}] — Nguyên nhân: ${reason}${
+            r.remediationPlan ? `, xử lý: ${r.remediationPlan}` : ''
+          })`;
+        }
         const actual = getActualTotalStudents(r);
         const sw = getSoftwareStudentCount(r);
         const diff = sw - actual;
-        const diffText =
-          diff < 0
-            ? `phần mềm ít hơn thực tế ${formatNumberVN(Math.abs(diff))} HS`
-            : `phần mềm nhiều hơn thực tế +${formatNumberVN(diff)} HS`;
         return `${r.branchName} (thực tế ${formatNumberVN(actual)} HS, trên phần mềm ${formatNumberVN(
           sw
-        )} HS — ${diffText}${
-          r.softwareDeploymentNotes ? `, ghi nhận: ${r.softwareDeploymentNotes}` : ''
+        )} HS — lệch ${formatSignedDiffVN(diff)}${
+          r.discrepancyReason
+            ? `, nguyên nhân: ${r.discrepancyReason}`
+            : r.softwareDeploymentNotes
+            ? `, ghi nhận: ${r.softwareDeploymentNotes}`
+            : ''
         })`;
       })
       .join('; ');
 
     return `Theo số liệu đối soát ngày ${formattedDate}, tổng số học sinh thực tế (đi học + xin nghỉ) là ${formatNumberVN(
       totalActualStudents
-    )} học sinh, tổng số lượng học sinh trên phần mềm là ${formatNumberVN(
+    )} học sinh, tổng số lượt ghi nhận trên phần mềm là ${formatNumberVN(
       totalSoftwareStudents
-    )} học sinh (tỷ lệ đồng bộ đạt ${syncRate}%, tổng chênh lệch ${
-      totalSoftwareDiff > 0 ? `+${formatNumberVN(totalSoftwareDiff)}` : formatNumberVN(totalSoftwareDiff)
-    } học sinh). Ghi nhận ${
-      discrepancyReports.length
-    } cơ sở có chênh lệch số liệu giữa thực tế và phần mềm cần rà soát: ${detailDiffs}.`;
+    )}${
+      hasAnyRichSoftwareMetrics
+        ? ` (Học chính C: ${formatNumberVN(sumSwPresent)}, Học bù B: ${formatNumberVN(
+            sumSwMakeup
+          )}, Nghỉ PM: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatNumberVN(
+            sumSwUnmarked
+          )})`
+        : ''
+    }. ${
+      discrepancyRows.length > 0
+        ? `Ghi nhận ${discrepancyRows.length} cơ sở có chênh lệch số liệu cần rà soát: ${detailDiffs}.`
+        : 'Các cơ sở đã nộp báo cáo có số liệu khớp với phần mềm.'
+    }`;
   };
 
-  // Synthesize Section IV: VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO
   const buildIssuesSectionText = (): string => {
     if (orderedSubmittedReports.length === 0) {
       return `Chưa có phiếu báo cáo nào được ghi nhận trong ngày ${formattedDate}.`;
@@ -170,7 +343,6 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     return `Theo các phiếu báo cáo ngày ${formattedDate}, ghi nhận ${urgentReports.length} cơ sở có vấn đề/đề xuất cần Ban lãnh đạo xem xét chỉ đạo: ${detailParts.join(' ')}`;
   };
 
-  // Synthesize Section V: NHẬN ĐỊNH CHUNG
   const buildGeneralAssessmentText = (): string => {
     if (orderedSubmittedReports.length === 0) {
       return `Trong ngày ${formattedDate}, hiện chưa có cơ sở nào gửi phiếu báo cáo lên hệ thống.`;
@@ -183,15 +355,11 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       : '';
 
     const softwareSummaryPart =
-      discrepancyReports.length === 0
-        ? ` Công tác triển khai phần mềm tại các cơ sở đạt 100% đồng bộ giữa số lượng học sinh thực tế (${formatNumberVN(
+      discrepancyRows.length === 0
+        ? ` Công tác triển khai phần mềm tại các cơ sở đạt đồng bộ giữa số lượng học sinh thực tế (${formatNumberVN(
             totalActualStudents
-          )} HS) và số lượng trên phần mềm.`
-        : ` Về công tác triển khai phần mềm, toàn hệ thống ghi nhận ${formatNumberVN(
-            totalSoftwareStudents
-          )}/${formatNumberVN(totalActualStudents)} học sinh trên phần mềm (còn ${
-            discrepancyReports.length
-          } cơ sở đang rà soát điều chỉnh độ lệch số liệu).`;
+          )} HS) và dữ liệu trên phần mềm.`
+        : ` Về công tác đối soát điểm danh phần mềm, còn ${discrepancyRows.length} cơ sở đang rà soát điều chỉnh độ lệch số liệu.`;
 
     const abnormalTeacherReports = orderedSubmittedReports.filter(
       (r) =>
@@ -263,43 +431,44 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const handleCopyPlainTextReport = async () => {
     const lines: string[] = [
       'HỆ THỐNG GIÁO DỤC CHẤT LƯỢNG CAO VIỆT BẮC',
-      'BÁO CÁO TỔNG HỢP TÌNH HÌNH HOẠT ĐỘNG CÁC CƠ SỞ',
+      'BÁO CÁO TỔNG HỢP TÌNH HÌNH HOẠT ĐỘNG & ĐỐI SOÁT ĐIỂM DANH CÁC CƠ SỞ',
       `NGÀY ${formattedDate}`,
       '',
       'I. TÌNH HÌNH CHUNG',
-      `Có ${paddedReportCount} phiếu báo cáo theo ngày báo cáo ${formattedDate}. Theo số liệu ghi nhận trong các phiếu, tổng số học sinh đi học là ${formatNumberVN(
+      `Có ${paddedReportCount} phiếu báo cáo theo ngày báo cáo ${formattedDate}. Tổng số học sinh đi học thực tế là ${formatNumberVN(
         totalAttending
       )} và học sinh xin nghỉ là ${formatNumberVN(
         totalAbsent
       )} (tổng sĩ số thực tế: ${formatNumberVN(
         totalActualStudents
-      )}, số học sinh trên phần mềm: ${formatNumberVN(
-        totalSoftwareStudents
-      )}). Số liệu được tổng hợp theo đúng cột “NGÀY BÁO CÁO”.`,
-      `- Số phiếu báo cáo: ${paddedReportCount}`,
-      `- Học sinh đi học: ${formatNumberVN(totalAttending)}`,
-      `- Học sinh xin nghỉ: ${formatNumberVN(totalAbsent)}`,
-      `- Tổng HS thực tế / Trên phần mềm: ${formatNumberVN(totalActualStudents)} / ${formatNumberVN(
-        totalSoftwareStudents
-      )} (Chênh lệch: ${totalSoftwareDiff > 0 ? `+${totalSoftwareDiff}` : totalSoftwareDiff})`,
+      )}, số lượt trên phần mềm: ${formatNumberVN(totalSoftwareStudents)}).`,
       '',
-      'II. TỔNG HỢP THEO CƠ SỞ',
-      ...orderedSubmittedReports.map((r) => {
-        const actual = getActualTotalStudents(r);
-        const sw = getSoftwareStudentCount(r);
-        const diff = sw - actual;
-        return `• ${r.branchName}: Đi học ${formatNumberVN(
-          r.attendingCount
-        )} | Xin nghỉ ${formatNumberVN(r.absentCount)} | Thực tế: ${formatNumberVN(
-          actual
-        )} | Phần mềm: ${formatNumberVN(sw)} (${
-          diff === 0 ? 'Khớp' : diff > 0 ? `+${diff}` : diff
-        }) | Triển khai PM: ${r.softwareDeploymentNotes || 'Đã đồng bộ'} | Ghi chú: ${
-          r.generalNotes
-        }`;
+      'II. BẢNG ĐỐI SOÁT CHI TIẾT THEO CƠ SỞ',
+      ...allRows.map((row) => {
+        const r = row.report;
+        const sw = row.effectiveSoftware;
+        const attActual = r ? formatNumberVN(r.attendingCount) : 'Chưa gửi';
+        const absActual = r ? formatNumberVN(r.absentCount) : 'Chưa gửi';
+        const cStr = sw ? formatNumberVN(sw.present) : '—';
+        const bStr = sw ? formatNumberVN(sw.makeup) : '—';
+        const cbStr = sw
+          ? formatNumberVN(sw.totalAttending)
+          : row.legacySoftwareTotal !== null
+          ? formatNumberVN(row.legacySoftwareTotal)
+          : '—';
+        const absSwStr = sw ? formatNumberVN(sw.absent) : '—';
+        const unmarkedStr = sw ? formatNumberVN(sw.unmarkedCount) : '—';
+        const attDiffStr = formatSignedDiffVN(row.evaluation.attendingDiff);
+        const absDiffStr = formatSignedDiffVN(row.evaluation.absentDiff);
+        const reasonStr =
+          r?.discrepancyReason || r?.softwareDeploymentNotes || r?.generalNotes || '—';
+
+        return `• ${row.branch.branchName} [${
+          r ? 'Đã gửi' : 'Chưa gửi'
+        } | ${row.evaluation.statusLabel}]: Đi học TT ${attActual} | Nghỉ TT ${absActual} | PM (Học chính C: ${cStr}, Học bù B: ${bStr}, Tổng C+B: ${cbStr}, Nghỉ: ${absSwStr}, Chưa ĐD: ${unmarkedStr}) | Lệch đi học: ${attDiffStr} | Lệch nghỉ: ${absDiffStr} | Nguyên nhân/Ghi chú: ${reasonStr}`;
       }),
       '',
-      'III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LƯỢNG HỌC SINH',
+      'III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH',
       sectionSoftwareText,
       '',
       'IV. VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO',
@@ -321,36 +490,45 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const handleExportCSV = () => {
     const headers = [
       'Ngày báo cáo',
-      'Cơ sở',
-      'Học sinh đi học',
-      'Học sinh xin nghỉ',
-      'Tổng HS thực tế',
-      'Số HS trên phần mềm',
-      'Chênh lệch (Phần mềm - Thực tế)',
-      'Công việc triển khai phần mềm',
+      'Tên cơ sở',
+      'Số đi học thực tế',
+      'Số nghỉ thực tế',
+      'Học chính (C) trên phần mềm',
+      'Học bù (B) trên phần mềm',
+      'Tổng C+B',
+      'Số nghỉ trên phần mềm',
+      'Số chưa điểm danh',
+      'Chênh lệch đi học (TT - PM)',
+      'Chênh lệch nghỉ (TT - PM)',
+      'Nguyên nhân chênh lệch',
+      'Phương án xử lý',
+      'Trạng thái đồng bộ',
+      'Trạng thái gửi báo cáo',
       'Tình hình / Ghi chú',
-      'Tình hình GV & Công việc',
-      'Vấn đề / Đề xuất BGĐ',
-      'Người báo cáo',
     ];
-    const rows = orderedSubmittedReports.map((r) => {
-      const actual = getActualTotalStudents(r);
-      const sw = getSoftwareStudentCount(r);
-      const diff = sw - actual;
-      const swNotes = r.softwareDeploymentNotes || 'Đã đồng bộ sĩ số trên phần mềm.';
+    const rows = allRows.map((row) => {
+      const r = row.report;
+      const sw = row.effectiveSoftware;
+      const reason = r?.discrepancyReason || r?.softwareDeploymentNotes || '';
+      const plan = r?.remediationPlan || '';
+      const notes = r?.generalNotes || '';
       return [
         formattedDate,
-        r.branchName,
-        String(r.attendingCount),
-        String(r.absentCount),
-        String(actual),
-        String(sw),
-        String(diff),
-        `"${swNotes.replace(/"/g, '""')}"`,
-        `"${r.generalNotes.replace(/"/g, '""')}"`,
-        `"${r.teacherWorkNotes.replace(/"/g, '""')}"`,
-        `"${r.issuesAndProposals.replace(/"/g, '""')}"`,
-        `"${r.authorName.replace(/"/g, '""')}"`,
+        `"${row.branch.branchName.replace(/"/g, '""')}"`,
+        r ? String(r.attendingCount) : '',
+        r ? String(r.absentCount) : '',
+        sw ? String(sw.present) : '',
+        sw ? String(sw.makeup) : '',
+        sw ? String(sw.totalAttending) : row.legacySoftwareTotal !== null ? String(row.legacySoftwareTotal) : '',
+        sw ? String(sw.absent) : '',
+        sw ? String(sw.unmarkedCount) : '',
+        row.evaluation.attendingDiff !== null ? String(row.evaluation.attendingDiff) : '',
+        row.evaluation.absentDiff !== null ? String(row.evaluation.absentDiff) : '',
+        `"${reason.replace(/"/g, '""')}"`,
+        `"${plan.replace(/"/g, '""')}"`,
+        `"${row.evaluation.statusLabel.replace(/"/g, '""')}"`,
+        r ? 'Đã gửi báo cáo' : 'Chưa gửi báo cáo',
+        `"${notes.replace(/"/g, '""')}"`,
       ];
     });
 
@@ -360,7 +538,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `Bao_cao_Viet_Bac_${selectedDate}.csv`);
+    link.setAttribute('download', `Doi_soat_Viet_Bac_${selectedDate}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -370,123 +548,259 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const missingBranches = activeBranches.filter(
     (b) => !reportsForDate.some((r) => r.branchCode === b.branchCode)
   );
-
   const todayISO = getTodayISO();
+
+  const renderSyncBadge = (row: BranchReconciliationRow) => {
+    const st = row.evaluation.status;
+    if (st === 'matched') {
+      return (
+        <span className="inline-block text-[11px] font-sans font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Số liệu khớp
+        </span>
+      );
+    }
+    if (st === 'mismatched') {
+      return (
+        <span className="inline-block text-[11px] font-sans font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Số liệu chênh lệch
+        </span>
+      );
+    }
+    if (st === 'incomplete_attendance') {
+      return (
+        <span className="inline-block text-[11px] font-sans font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Chưa hoàn thành ĐD
+        </span>
+      );
+    }
+    if (st === 'unlinked') {
+      return (
+        <span className="inline-block text-[11px] font-sans font-medium text-slate-600 bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Chưa liên kết cơ sở
+        </span>
+      );
+    }
+    if (st === 'connection_error') {
+      return (
+        <span className="inline-block text-[11px] font-sans font-semibold text-red-800 bg-red-50 border border-red-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Lỗi kết nối
+        </span>
+      );
+    }
+    // Check legacy report fallback
+    if (row.report && row.legacySoftwareTotal !== null) {
+      const legacyDiff = row.legacySoftwareTotal - getActualTotalStudents(row.report);
+      return legacyDiff === 0 ? (
+        <span className="inline-block text-[11px] font-sans font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Số liệu khớp (Lịch sử)
+        </span>
+      ) : (
+        <span className="inline-block text-[11px] font-sans font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded px-1.5 py-0.5 whitespace-nowrap">
+          Số liệu chênh lệch
+        </span>
+      );
+    }
+    return (
+      <span className="inline-block text-[11px] font-sans font-medium text-slate-600 bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 whitespace-nowrap">
+        Dữ liệu chưa cập nhật
+      </span>
+    );
+  };
 
   return (
     <div className="space-y-4 sm:space-y-6">
-      {/* Control Toolbar (Hidden when printing, responsive grid on mobile) */}
-      <div className="no-print bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4">
-          <div className="w-full sm:w-auto">
-            <label className="block text-xs text-slate-500 mb-1">
-              Chọn ngày báo cáo thực tế
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                type="date"
-                value={selectedDate}
-                onChange={(e) => onDateChange(e.target.value)}
-                className="flex-1 sm:flex-initial min-h-[40px] text-sm font-mono font-medium border border-slate-300 rounded-lg px-3 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
-              />
-              {selectedDate !== todayISO && (
+      {/* Control Toolbar (Hidden when printing) */}
+      <div className="no-print bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-3.5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">
+                Chọn ngày báo cáo thực tế
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => onDateChange(e.target.value)}
+                  className="min-h-[40px] text-sm font-mono font-medium border border-slate-300 rounded-lg px-3 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                />
+                {selectedDate !== todayISO && (
+                  <button
+                    type="button"
+                    onClick={() => onDateChange(todayISO)}
+                    className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Hôm nay
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => onDateChange(todayISO)}
-                  className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  onClick={onManualRefreshAttendance}
+                  disabled={isSyncingAll}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-950 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Hôm nay
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingAll ? 'animate-spin' : ''}`} />
+                  <span>{isSyncingAll ? 'Đang đồng bộ...' : 'Đồng bộ điểm danh'}</span>
                 </button>
-              )}
+              </div>
             </div>
           </div>
 
-          <div className="h-8 w-px bg-slate-200 hidden sm:block" />
+          {/* Action buttons */}
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSeedSampleForSelectedDate}
+              disabled={isSeeding}
+              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Database className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+              <span className="truncate">
+                {isSeeding ? 'Đang nạp...' : 'Nạp số liệu mẫu'}
+              </span>
+            </button>
 
-          <div className="w-full sm:w-auto">
-            <div className="text-xs text-slate-500 mb-1">Chế độ hiển thị Mục II</div>
-            <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setFilterMode('all_branches')}
-                className={`min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  filterMode === 'all_branches'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Tất cả cơ sở ({activeBranches.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilterMode('submitted_only')}
-                className={`min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  filterMode === 'submitted_only'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Đã nộp ({totalReportsCount})
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Xuất Excel</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyPlainTextReport}
+              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                  <span className="text-emerald-700 truncate">Đã sao chép</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Sao chép văn bản</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">In / Xuất PDF</span>
+            </button>
           </div>
         </div>
 
-        {/* Action buttons: 2x2 grid on mobile, inline flex on desktop */}
-        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleSeedSampleForSelectedDate}
-            disabled={isSeeding}
-            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            title={`Nạp bộ dữ liệu mẫu 08 cơ sở vào ngày đang chọn (${formattedDate})`}
-          >
-            <Database className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-            <span className="truncate">
-              {isSeeding ? 'Đang nạp...' : 'Nạp số liệu mẫu'}
-            </span>
-          </button>
+        {/* Section 7: 5 Filter Tabs */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs text-slate-500 mr-1">Bộ lọc đối soát:</span>
+            <button
+              type="button"
+              onClick={() => setFilterMode('all')}
+              className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                filterMode === 'all'
+                  ? 'bg-blue-900 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Tất cả ({allRows.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('discrepancy')}
+              className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                filterMode === 'discrepancy'
+                  ? 'bg-amber-800 text-white'
+                  : 'bg-amber-50 text-amber-900 hover:bg-amber-100'
+              }`}
+            >
+              Có chênh lệch ({countDiscrepancy})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('incomplete_attendance')}
+              className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                filterMode === 'incomplete_attendance'
+                  ? 'bg-blue-800 text-white'
+                  : 'bg-blue-50 text-blue-900 hover:bg-blue-100'
+              }`}
+            >
+              Chưa điểm danh đầy đủ ({countIncomplete})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('unsubmitted')}
+              className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                filterMode === 'unsubmitted'
+                  ? 'bg-slate-800 text-white'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
+            >
+              Chưa gửi báo cáo ({countUnsubmitted})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('sync_error')}
+              className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                filterMode === 'sync_error'
+                  ? 'bg-red-800 text-white'
+                  : 'bg-red-50 text-red-900 hover:bg-red-100'
+              }`}
+            >
+              Lỗi đồng bộ / Chưa liên kết ({countSyncError})
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onClick={handleExportCSV}
-            disabled={orderedSubmittedReports.length === 0}
-            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Xuất Excel</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleCopyPlainTextReport}
-            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            {copied ? (
-              <>
-                <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                <span className="text-emerald-700 truncate">Đã sao chép</span>
-              </>
-            ) : (
-              <>
-                <Copy className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Sao chép văn bản</span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Printer className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">In / Xuất PDF</span>
-          </button>
+          {anyDivergedRow && (
+            <div className="inline-flex items-center gap-1 p-1 bg-amber-100/80 border border-amber-300 rounded-lg text-xs">
+              <button
+                type="button"
+                onClick={() => setViewSnapshotMode('snapshot')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer ${
+                  viewSnapshotMode === 'snapshot'
+                    ? 'bg-white text-amber-950 shadow-2xs'
+                    : 'text-amber-900'
+                }`}
+              >
+                Số liệu lúc gửi phiếu
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewSnapshotMode('latest')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer ${
+                  viewSnapshotMode === 'latest'
+                    ? 'bg-white text-blue-950 shadow-2xs'
+                    : 'text-amber-900'
+                }`}
+              >
+                Số liệu PM mới nhất
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Missing branches prompt banner (Hidden when printing) */}
+      {/* Section 9: Post-submission attendance change alert banner */}
+      {anyDivergedRow && (
+        <div className="no-print bg-amber-50 border border-amber-300 rounded-xl px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-950">
+          <div className="flex items-start gap-2">
+            <History className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+            <div>
+              <strong>Cảnh báo thay đổi dữ liệu sau khi gửi báo cáo:</strong> Có cơ sở phát sinh cập nhật điểm danh mới trên phần mềm sau thời điểm Quản lý gửi phiếu báo cáo. Bạn có thể chuyển đổi xem giữa <strong>"Số liệu lúc gửi phiếu"</strong> (không ghi đè bản ghi lịch sử) và <strong>"Số liệu PM mới nhất"</strong>.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Missing branches prompt banner */}
       {missingBranches.length > 0 && (
         <div className="no-print bg-amber-50/90 border border-amber-200 rounded-xl px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="text-xs text-amber-950 leading-relaxed">
@@ -494,12 +808,12 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
               Còn {missingBranches.length}/{activeBranches.length} cơ sở chưa gửi báo cáo ngày{' '}
               {formattedDate}:
             </span>{' '}
-            {missingBranches.map((b) => b.branchName).join(', ')}.
+            {missingBranches.map((b) => b.branchName).join(', ')}. (Số liệu điểm danh tự động vẫn được hiển thị trực tiếp bên dưới nếu cơ sở đã liên kết).
           </div>
           <button
             type="button"
             onClick={() => onSelectBranchToReport(missingBranches[0].branchCode)}
-            className="min-h-[40px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-950 bg-amber-200/80 hover:bg-amber-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="min-h-[38px] w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-950 bg-amber-200/80 hover:bg-amber-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <PlusCircle className="w-3.5 h-3.5" />
             <span>Nhập báo cáo cho {missingBranches[0].branchName}</span>
@@ -508,7 +822,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       )}
 
       {/* OFFICIAL VIET BAC DOCUMENT SHEET */}
-      <div className="bg-white border border-slate-300 rounded-xl p-4 sm:p-10 lg:p-12 max-w-5xl mx-auto shadow-2xs print:border-0 print:p-0 print:shadow-none">
+      <div className="bg-white border border-slate-300 rounded-xl p-4 sm:p-8 lg:p-10 max-w-6xl mx-auto shadow-2xs print:border-0 print:p-0 print:shadow-none">
         {/* Document Header */}
         <div className="text-center font-document text-slate-950 mb-6 sm:mb-8 space-y-1">
           <div className="text-sm sm:text-lg font-bold tracking-tight">
@@ -517,9 +831,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <div className="text-base sm:text-xl font-bold tracking-tight">
             BÁO CÁO TỔNG HỢP TÌNH HÌNH HOẠT ĐỘNG CÁC CƠ SỞ
           </div>
-          <div className="text-sm sm:text-lg font-bold">
-            NGÀY {formattedDate}
-          </div>
+          <div className="text-sm sm:text-lg font-bold">NGÀY {formattedDate}</div>
         </div>
 
         {/* SECTION I: TÌNH HÌNH CHUNG */}
@@ -530,18 +842,18 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed mb-4">
             Có <span className="font-mono font-semibold">{paddedReportCount}</span> phiếu báo cáo
             theo ngày báo cáo <span className="font-mono">{formattedDate}</span>. Theo số liệu ghi
-            nhận trong các phiếu, tổng số học sinh đi học là{' '}
+            nhận trong các phiếu, tổng số học sinh đi học thực tế là{' '}
             <span className="font-mono font-semibold">{formatNumberVN(totalAttending)}</span> và học
             sinh xin nghỉ là{' '}
             <span className="font-mono font-semibold">{formatNumberVN(totalAbsent)}</span> (tổng số
             học sinh thực tế là{' '}
             <span className="font-mono font-semibold">{formatNumberVN(totalActualStudents)}</span>,
-            số lượng học sinh trên phần mềm là{' '}
+            tổng số lượt ghi nhận trên phần mềm là{' '}
             <span className="font-mono font-semibold">{formatNumberVN(totalSoftwareStudents)}</span>
             ). Số liệu được tổng hợp theo đúng cột “NGÀY BÁO CÁO”.
           </p>
 
-          {/* Mobile 2x3 Grid for Section I (Shown on mobile screens, hidden on sm+ and print) */}
+          {/* Mobile 2x3 Grid for Section I */}
           <div className="sm:hidden print:hidden grid grid-cols-2 gap-2 font-document">
             <div className="border border-slate-900 p-2.5 text-center">
               <div className="text-[11px] font-bold text-slate-700">SỐ PHIẾU BÁO CÁO</div>
@@ -550,37 +862,35 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
               </div>
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
-              <div className="text-[11px] font-bold text-slate-700">HỌC SINH ĐI HỌC</div>
+              <div className="text-[11px] font-bold text-slate-700">ĐI HỌC THỰC TẾ</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
                 {formatNumberVN(totalAttending)}
               </div>
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
-              <div className="text-[11px] font-bold text-slate-700">HỌC SINH XIN NGHỈ</div>
+              <div className="text-[11px] font-bold text-slate-700">XIN NGHỈ THỰC TẾ</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
                 {formatNumberVN(totalAbsent)}
               </div>
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
-              <div className="text-[11px] font-bold text-slate-700">TỔNG HS THỰC TẾ</div>
+              <div className="text-[11px] font-bold text-slate-700">ĐI HỌC PM (C+B)</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
-                {formatNumberVN(totalActualStudents)}
+                {hasAnyRichSoftwareMetrics
+                  ? formatNumberVN(sumSwAttending)
+                  : formatNumberVN(totalSoftwareStudents)}
               </div>
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
-              <div className="text-[11px] font-bold text-slate-700">HS TRÊN PHẦN MỀM</div>
+              <div className="text-[11px] font-bold text-slate-700">NGHỈ TRÊN PM</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
-                {formatNumberVN(totalSoftwareStudents)}
+                {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
               </div>
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
-              <div className="text-[11px] font-bold text-slate-700">CHÊNH LỆCH (PM - TT)</div>
+              <div className="text-[11px] font-bold text-slate-700">CHƯA ĐIỂM DANH</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
-                {totalSoftwareDiff === 0
-                  ? '0 (Khớp)'
-                  : totalSoftwareDiff > 0
-                  ? `+${formatNumberVN(totalSoftwareDiff)}`
-                  : formatNumberVN(totalSoftwareDiff)}
+                {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '0'}
               </div>
             </div>
           </div>
@@ -594,19 +904,19 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     SỐ PHIẾU BÁO CÁO
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
-                    HỌC SINH ĐI HỌC
+                    HỌC SINH ĐI HỌC (TT)
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
-                    HỌC SINH XIN NGHỈ
+                    HỌC SINH XIN NGHỈ (TT)
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
-                    TỔNG HS THỰC TẾ
+                    TỔNG C+B TRÊN PM
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
-                    HS TRÊN PHẦN MỀM
+                    SỐ NGHỈ TRÊN PM
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
-                    CHÊNH LỆCH (PM - TT)
+                    CHƯA ĐIỂM DANH
                   </th>
                 </tr>
               </thead>
@@ -622,17 +932,17 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     {formatNumberVN(totalAbsent)}
                   </td>
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
-                    {formatNumberVN(totalActualStudents)}
+                    {hasAnyRichSoftwareMetrics
+                      ? `${formatNumberVN(sumSwAttending)} (Học chính: ${formatNumberVN(
+                          sumSwPresent
+                        )} | Học bù: ${formatNumberVN(sumSwMakeup)})`
+                      : formatNumberVN(totalSoftwareStudents)}
                   </td>
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
-                    {formatNumberVN(totalSoftwareStudents)}
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
                   </td>
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
-                    {totalSoftwareDiff === 0
-                      ? '0 (Khớp)'
-                      : totalSoftwareDiff > 0
-                      ? `+${formatNumberVN(totalSoftwareDiff)}`
-                      : formatNumberVN(totalSoftwareDiff)}
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '0'}
                   </td>
                 </tr>
               </tbody>
@@ -640,374 +950,450 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           </div>
         </div>
 
-        {/* SECTION II: TỔNG HỢP THEO CƠ SỞ & ĐỐI SOÁT PHẦN MỀM */}
+        {/* SECTION II: BẢNG ĐỐI SOÁT THEO CƠ SỞ (Section 7 - 13 Columns) */}
         <div className="mb-6 sm:mb-7">
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-2.5">
-            II. TỔNG HỢP THEO CƠ SỞ & ĐỐI SOÁT PHẦN MỀM
+            II. TỔNG HỢP THEO CƠ SỞ & ĐỐI SOÁT SỐ LIỆU ĐIỂM DANH
           </h2>
 
-          {/* Mobile Stacked Cards for Section II (No horizontal scroll needed on phone, hidden on md+ and print) */}
+          {/* Mobile Stacked Cards for Section II */}
           <div className="md:hidden print:hidden space-y-2.5 font-document">
-            {filterMode === 'all_branches' ? (
-              activeBranches.map((branch) => {
-                const report = reportsForDate.find((r) => r.branchCode === branch.branchCode);
-                const actualTotal = report ? getActualTotalStudents(report) : 0;
-                const swTotal = report ? getSoftwareStudentCount(report) : 0;
-                const diff = swTotal - actualTotal;
-
+            {filteredRows.length === 0 ? (
+              <div className="border border-slate-900 rounded-lg p-6 text-center font-sans text-sm text-slate-500">
+                Không có cơ sở nào khớp với bộ lọc đang chọn.
+              </div>
+            ) : (
+              filteredRows.map((row) => {
+                const { branch, report, effectiveSoftware: sw, evaluation } = row;
                 return (
                   <div
                     key={branch.branchCode}
-                    className="border border-slate-900 rounded-lg p-3 bg-white space-y-2"
+                    className="border border-slate-900 rounded-lg p-3 bg-white space-y-2.5"
                   >
                     <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                      <div className="font-bold text-base text-slate-950">
-                        Cơ sở {branch.branchName}
+                      <div>
+                        <div className="font-bold text-base text-slate-950">
+                          Cơ sở {branch.branchName}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          {renderSyncBadge(row)}
+                          <span
+                            className={`text-[11px] font-sans font-medium px-1.5 py-0.5 rounded ${
+                              report
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            }`}
+                          >
+                            {report ? 'Đã gửi báo cáo' : 'Chưa gửi báo cáo'}
+                          </span>
+                        </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => onSelectBranchToReport(branch.branchCode)}
-                        className="font-sans text-xs font-medium text-blue-900 bg-blue-50 px-2.5 py-1 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                        className="font-sans text-xs font-medium text-blue-900 bg-blue-50 px-2.5 py-1 rounded-md inline-flex items-center gap-1 cursor-pointer shrink-0"
                       >
                         <Edit3 className="w-3 h-3" />
                         <span>{report ? 'Sửa phiếu' : 'Nhập phiếu'}</span>
                       </button>
                     </div>
 
-                    {report ? (
-                      <>
-                        <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 p-2 rounded border border-slate-200/80 font-sans">
-                          <div>
-                            <div className="text-[11px] text-slate-500">Đi học / Nghỉ</div>
-                            <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                              {formatNumberVN(report.attendingCount)} / {formatNumberVN(report.absentCount)}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-[11px] text-slate-500">Tổng thực tế</div>
-                            <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                              {formatNumberVN(actualTotal)}
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-[11px] text-slate-500">Phần mềm</div>
-                            <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                              {formatNumberVN(swTotal)}{' '}
-                              <span
-                                className={
-                                  diff === 0
-                                    ? 'text-emerald-700'
-                                    : diff > 0
-                                    ? 'text-blue-800'
-                                    : 'text-amber-800'
-                                }
-                              >
-                                ({diff === 0 ? 'Khớp' : diff > 0 ? `+${diff}` : diff})
-                              </span>
-                            </div>
-                          </div>
+                    <div className="grid grid-cols-2 gap-2 text-xs font-sans">
+                      <div className="bg-slate-50 border border-slate-200 rounded p-2">
+                        <div className="text-[11px] font-semibold text-slate-600 mb-1">
+                          Thực tế Quản lý báo cáo
                         </div>
+                        <div className="font-mono">
+                          Đi học:{' '}
+                          <strong>
+                            {report ? formatNumberVN(report.attendingCount) : 'Chưa gửi'}
+                          </strong>
+                        </div>
+                        <div className="font-mono">
+                          Nghỉ:{' '}
+                          <strong>
+                            {report ? formatNumberVN(report.absentCount) : 'Chưa gửi'}
+                          </strong>
+                        </div>
+                      </div>
 
-                        <div className="text-xs sm:text-sm space-y-1 pt-0.5">
-                          <div>
-                            <span className="font-bold">Triển khai PM:</span>{' '}
-                            {report.softwareDeploymentNotes ||
-                              'Đã đồng bộ sĩ số và điểm danh trên phần mềm.'}
-                          </div>
-                          <div>
-                            <span className="font-bold">Tình hình / Ghi chú:</span>{' '}
-                            {report.generalNotes}
-                          </div>
+                      <div className="bg-blue-50/50 border border-blue-200/70 rounded p-2">
+                        <div className="text-[11px] font-semibold text-blue-900 mb-1">
+                          Tự động trên Phần mềm
                         </div>
-                      </>
-                    ) : (
-                      <div className="text-xs font-sans text-amber-800 py-1">
-                        Chưa gửi phiếu báo cáo ngày {formattedDate}.
+                        {sw ? (
+                          <>
+                            <div className="font-mono">
+                              C+B: <strong>{formatNumberVN(sw.totalAttending)}</strong> (Học chính:{' '}
+                              {sw.present}, Học bù: {sw.makeup})
+                            </div>
+                            <div className="font-mono">
+                              Nghỉ: <strong>{formatNumberVN(sw.absent)}</strong> · Chưa ĐD:{' '}
+                              <strong>{formatNumberVN(sw.unmarkedCount)}</strong>
+                            </div>
+                          </>
+                        ) : row.legacySoftwareTotal !== null ? (
+                          <div className="font-mono">
+                            Tổng PM: <strong>{formatNumberVN(row.legacySoftwareTotal)}</strong>
+                          </div>
+                        ) : (
+                          <div className="text-slate-500">Chưa có dữ liệu đồng bộ</div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs font-sans bg-slate-50 p-2 rounded border border-slate-200/80">
+                      <div>
+                        Chênh lệch đi học:{' '}
+                        <strong className="font-mono">
+                          {formatSignedDiffVN(evaluation.attendingDiff)}
+                        </strong>
+                      </div>
+                      <div>
+                        Chênh lệch nghỉ:{' '}
+                        <strong className="font-mono">
+                          {formatSignedDiffVN(evaluation.absentDiff)}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {(report?.discrepancyReason ||
+                      report?.remediationPlan ||
+                      report?.generalNotes) && (
+                      <div className="text-xs space-y-1 pt-0.5">
+                        {report.discrepancyReason && (
+                          <div>
+                            <span className="font-bold">Nguyên nhân lệch:</span>{' '}
+                            {report.discrepancyReason}
+                            {report.remediationPlan ? ` (Xử lý: ${report.remediationPlan})` : ''}
+                          </div>
+                        )}
+                        <div>
+                          <span className="font-bold">Ghi chú:</span> {report.generalNotes}
+                        </div>
                       </div>
                     )}
                   </div>
                 );
               })
-            ) : orderedSubmittedReports.length > 0 ? (
-              orderedSubmittedReports.map((report) => {
-                const actualTotal = getActualTotalStudents(report);
-                const swTotal = getSoftwareStudentCount(report);
-                const diff = swTotal - actualTotal;
-
-                return (
-                  <div
-                    key={report.id}
-                    className="border border-slate-900 rounded-lg p-3 bg-white space-y-2"
-                  >
-                    <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                      <div className="font-bold text-base text-slate-950">
-                        Cơ sở {report.branchName}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onSelectBranchToReport(report.branchCode)}
-                        className="font-sans text-xs font-medium text-blue-900 bg-blue-50 px-2.5 py-1 rounded-md inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Edit3 className="w-3 h-3" />
-                        <span>Sửa phiếu</span>
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 p-2 rounded border border-slate-200/80 font-sans">
-                      <div>
-                        <div className="text-[11px] text-slate-500">Đi học / Nghỉ</div>
-                        <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                          {formatNumberVN(report.attendingCount)} / {formatNumberVN(report.absentCount)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-slate-500">Tổng thực tế</div>
-                        <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                          {formatNumberVN(actualTotal)}
-                        </div>
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-slate-500">Phần mềm</div>
-                        <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                          {formatNumberVN(swTotal)}{' '}
-                          <span
-                            className={
-                              diff === 0
-                                ? 'text-emerald-700'
-                                : diff > 0
-                                ? 'text-blue-800'
-                                : 'text-amber-800'
-                            }
-                          >
-                            ({diff === 0 ? 'Khớp' : diff > 0 ? `+${diff}` : diff})
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="text-xs sm:text-sm space-y-1 pt-0.5">
-                      <div>
-                        <span className="font-bold">Triển khai PM:</span>{' '}
-                        {report.softwareDeploymentNotes ||
-                          'Đã đồng bộ sĩ số và điểm danh trên phần mềm.'}
-                      </div>
-                      <div>
-                        <span className="font-bold">Tình hình / Ghi chú:</span>{' '}
-                        {report.generalNotes}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
-            ) : (
-              <div className="border border-slate-900 rounded-lg p-6 text-center font-sans text-sm text-slate-500">
-                Chưa có cơ sở nào nộp báo cáo trong ngày {formattedDate}.
-              </div>
             )}
           </div>
 
-          {/* Desktop & Print Table for Section II */}
+          {/* Desktop & Print 13-Column Reconciliation Table for Section II */}
           <div className="hidden md:block print:block overflow-x-auto">
-            <table className="w-full border-collapse border border-slate-900 font-document text-sm sm:text-base">
+            <table className="w-full border-collapse border border-slate-900 font-document text-xs sm:text-[13px]">
               <thead>
-                <tr className="bg-slate-50/70">
-                  <th className="border border-slate-900 px-2.5 py-2 text-left font-bold w-[14%]">
-                    Cơ sở
+                <tr className="bg-slate-100/90 text-slate-950">
+                  <th className="border border-slate-900 px-2 py-2 text-left font-bold">
+                    Tên cơ sở
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-center font-bold w-[9%]">
-                    Đi học
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
+                    Đi học TT
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-center font-bold w-[9%]">
-                    Xin nghỉ
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
+                    Nghỉ TT
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-center font-bold w-[10%]">
-                    Tổng thực tế
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
+                    Học chính (C)
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-center font-bold w-[10%]">
-                    Trên phần mềm
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
+                    Học bù (B)
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-center font-bold w-[9%]">
-                    Chênh lệch
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/80">
+                    Tổng C+B
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-left font-bold w-[21%]">
-                    Công việc triển khai phần mềm
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
+                    Nghỉ (PM)
                   </th>
-                  <th className="border border-slate-900 px-2.5 py-2 text-left font-bold w-[18%]">
-                    Tình hình / ghi chú
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
+                    Chưa ĐD
+                  </th>
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
+                    Lệch đi học
+                  </th>
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
+                    Lệch nghỉ
+                  </th>
+                  <th className="border border-slate-900 px-2 py-2 text-left font-bold min-w-[160px]">
+                    Nguyên nhân chênh lệch / Ghi chú
+                  </th>
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
+                    Trạng thái đồng bộ
+                  </th>
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
+                    Trạng thái gửi
                   </th>
                 </tr>
               </thead>
               <tbody>
-                {filterMode === 'all_branches' ? (
-                  activeBranches.map((branch) => {
-                    const report = reportsForDate.find((r) => r.branchCode === branch.branchCode);
-                    const actualTotal = report ? getActualTotalStudents(report) : 0;
-                    const swTotal = report ? getSoftwareStudentCount(report) : 0;
-                    const diff = swTotal - actualTotal;
+                {filteredRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={13}
+                      className="border border-slate-900 px-4 py-6 text-center font-sans text-sm text-slate-500"
+                    >
+                      Không có cơ sở nào khớp với bộ lọc đang chọn.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredRows.map((row) => {
+                    const {
+                      branch,
+                      report,
+                      effectiveSoftware: sw,
+                      evaluation,
+                      snapshotDiverged,
+                    } = row;
+
+                    const legacyTotalDiff =
+                      !sw && report && row.legacySoftwareTotal !== null
+                        ? getActualTotalStudents(report) - row.legacySoftwareTotal
+                        : null;
 
                     return (
                       <tr
                         key={branch.branchCode}
                         className="group hover:bg-slate-50/80 transition-colors"
                       >
-                        <td className="border border-slate-900 px-2.5 py-2 align-middle">
+                        {/* 1. Tên cơ sở */}
+                        <td className="border border-slate-900 px-2 py-2 align-middle font-bold whitespace-nowrap">
                           <div className="flex items-center justify-between gap-1">
                             <span>{branch.branchName}</span>
                             <button
                               type="button"
                               onClick={() => onSelectBranchToReport(branch.branchCode)}
-                              className="no-print opacity-0 group-hover:opacity-100 focus:opacity-100 text-xs font-sans text-blue-800 hover:underline inline-flex items-center gap-0.5 cursor-pointer shrink-0"
-                              title="Chỉnh sửa hoặc gửi báo cáo cho cơ sở này"
+                              className="no-print opacity-0 group-hover:opacity-100 focus:opacity-100 text-[11px] font-sans font-normal text-blue-800 hover:underline inline-flex items-center gap-0.5 cursor-pointer shrink-0"
                             >
                               <Edit3 className="w-3 h-3" />
                               <span>{report ? 'Sửa' : 'Nhập'}</span>
                             </button>
                           </div>
+                          {snapshotDiverged && (
+                            <div
+                              className="no-print text-[10px] font-sans font-normal text-amber-800 mt-0.5 flex items-center gap-0.5"
+                              title="Số liệu điểm danh thay đổi sau khi đã gửi báo cáo"
+                            >
+                              <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                              <span>Có cập nhật sau khi gửi</span>
+                            </div>
+                          )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono align-middle">
+
+                        {/* 2. Số đi học thực tế */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle">
                           {report ? (
                             formatNumberVN(report.attendingCount)
                           ) : (
-                            <span className="text-slate-400 text-xs font-sans italic">Chưa nộp</span>
+                            <span className="text-slate-400 font-sans font-normal text-xs">—</span>
                           )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono align-middle">
+
+                        {/* 3. Số nghỉ thực tế */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle">
                           {report ? (
                             formatNumberVN(report.absentCount)
                           ) : (
-                            <span className="text-slate-400 text-xs font-sans italic">—</span>
+                            <span className="text-slate-400 font-sans font-normal text-xs">—</span>
                           )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono font-semibold align-middle">
-                          {report ? (
-                            formatNumberVN(actualTotal)
+
+                        {/* 4. Số C trên phần mềm */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
+                          {sw ? (
+                            formatNumberVN(sw.present)
                           ) : (
-                            <span className="text-slate-400 text-xs font-sans italic">—</span>
+                            <span className="text-slate-400 font-sans text-xs">—</span>
                           )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono font-semibold align-middle">
-                          {report ? (
-                            formatNumberVN(swTotal)
+
+                        {/* 5. Số B trên phần mềm */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
+                          {sw ? (
+                            formatNumberVN(sw.makeup)
                           ) : (
-                            <span className="text-slate-400 text-xs font-sans italic">—</span>
+                            <span className="text-slate-400 font-sans text-xs">—</span>
                           )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono align-middle">
-                          {report ? (
-                            diff === 0 ? (
-                              <span className="text-emerald-800">0</span>
-                            ) : diff > 0 ? (
-                              <span className="text-blue-800 font-semibold">
-                                +{formatNumberVN(diff)}
-                              </span>
-                            ) : (
-                              <span className="text-amber-800 font-semibold">
-                                {formatNumberVN(diff)}
-                              </span>
-                            )
+
+                        {/* 6. Tổng C+B */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle bg-blue-50/40">
+                          {sw ? (
+                            formatNumberVN(sw.totalAttending)
+                          ) : row.legacySoftwareTotal !== null ? (
+                            <span title="Tổng số HS trên phần mềm (bản ghi lịch sử)">
+                              {formatNumberVN(row.legacySoftwareTotal)}
+                            </span>
                           ) : (
-                            <span className="text-slate-400 text-xs font-sans italic">—</span>
+                            <span className="text-slate-400 font-sans font-normal text-xs">—</span>
                           )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 align-middle text-sm">
-                          {report ? (
-                            report.softwareDeploymentNotes ||
-                            'Đã đồng bộ sĩ số và điểm danh trên phần mềm.'
+
+                        {/* 7. Số nghỉ trên phần mềm */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
+                          {sw ? (
+                            formatNumberVN(sw.absent)
                           ) : (
-                            <span className="text-slate-400 text-xs font-sans italic">—</span>
+                            <span className="text-slate-400 font-sans text-xs">—</span>
                           )}
                         </td>
-                        <td className="border border-slate-900 px-2.5 py-2 align-middle text-sm">
+
+                        {/* 8. Số chưa điểm danh */}
+                        <td
+                          className={`border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20 ${
+                            sw && sw.unmarkedCount > 0 ? 'text-red-800 font-bold' : ''
+                          }`}
+                        >
+                          {sw ? (
+                            formatNumberVN(sw.unmarkedCount)
+                          ) : (
+                            <span className="text-slate-400 font-sans text-xs">—</span>
+                          )}
+                        </td>
+
+                        {/* 9. Chênh lệch đi học */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle">
+                          {evaluation.attendingDiff !== null ? (
+                            <span
+                              className={
+                                evaluation.attendingDiff === 0
+                                  ? 'text-emerald-800'
+                                  : 'text-amber-800'
+                              }
+                            >
+                              {formatSignedDiffVN(evaluation.attendingDiff)}
+                            </span>
+                          ) : legacyTotalDiff !== null ? (
+                            <span
+                              className={
+                                legacyTotalDiff === 0 ? 'text-emerald-800' : 'text-amber-800'
+                              }
+                            >
+                              {formatSignedDiffVN(legacyTotalDiff)}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 font-sans font-normal text-xs">—</span>
+                          )}
+                        </td>
+
+                        {/* 10. Chênh lệch nghỉ */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle">
+                          {evaluation.absentDiff !== null ? (
+                            <span
+                              className={
+                                evaluation.absentDiff === 0 ? 'text-emerald-800' : 'text-amber-800'
+                              }
+                            >
+                              {formatSignedDiffVN(evaluation.absentDiff)}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 font-sans font-normal text-xs">—</span>
+                          )}
+                        </td>
+
+                        {/* 11. Nguyên nhân chênh lệch / Ghi chú */}
+                        <td className="border border-slate-900 px-2 py-2 align-middle text-xs leading-snug">
                           {report ? (
-                            report.generalNotes
+                            <div className="space-y-0.5">
+                              {report.discrepancyReason && (
+                                <div className="text-amber-950 font-medium">
+                                  • Lệch: {report.discrepancyReason}
+                                  {report.remediationPlan ? ` (XL: ${report.remediationPlan})` : ''}
+                                </div>
+                              )}
+                              <div className="text-slate-800">
+                                {report.generalNotes || report.softwareDeploymentNotes}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-slate-400 font-sans italic">
+                              Chưa có giải trình từ cơ sở
+                            </span>
+                          )}
+                        </td>
+
+                        {/* 12. Trạng thái đồng bộ */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center align-middle">
+                          {renderSyncBadge(row)}
+                          {sw?.syncedAt && (
+                            <div className="no-print text-[10px] font-mono text-slate-500 mt-0.5">
+                              {formatDateTimeVN(sw.syncedAt).split(' ')[0]}
+                            </div>
+                          )}
+                        </td>
+
+                        {/* 13. Trạng thái gửi báo cáo */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center align-middle whitespace-nowrap">
+                          {report ? (
+                            <span className="inline-block text-[11px] font-sans font-semibold text-emerald-800">
+                              Đã gửi
+                            </span>
                           ) : (
                             <button
                               type="button"
                               onClick={() => onSelectBranchToReport(branch.branchCode)}
-                              className="no-print text-xs font-sans text-amber-800 hover:underline cursor-pointer"
+                              className="inline-block text-[11px] font-sans font-medium text-amber-800 hover:underline cursor-pointer"
                             >
-                              Chưa gửi — Nhấn để nhập
+                              Chưa gửi
                             </button>
                           )}
                         </td>
                       </tr>
                     );
                   })
-                ) : orderedSubmittedReports.length > 0 ? (
-                  orderedSubmittedReports.map((report) => {
-                    const actualTotal = getActualTotalStudents(report);
-                    const swTotal = getSoftwareStudentCount(report);
-                    const diff = swTotal - actualTotal;
-
-                    return (
-                      <tr key={report.id} className="group hover:bg-slate-50/80 transition-colors">
-                        <td className="border border-slate-900 px-2.5 py-2 align-middle">
-                          <div className="flex items-center justify-between gap-1">
-                            <span>{report.branchName}</span>
-                            <button
-                              type="button"
-                              onClick={() => onSelectBranchToReport(report.branchCode)}
-                              className="no-print opacity-0 group-hover:opacity-100 focus:opacity-100 text-xs font-sans text-blue-800 hover:underline inline-flex items-center gap-0.5 cursor-pointer shrink-0"
-                            >
-                              <Edit3 className="w-3 h-3" />
-                              <span>Sửa</span>
-                            </button>
-                          </div>
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono align-middle">
-                          {formatNumberVN(report.attendingCount)}
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono align-middle">
-                          {formatNumberVN(report.absentCount)}
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono font-semibold align-middle">
-                          {formatNumberVN(actualTotal)}
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono font-semibold align-middle">
-                          {formatNumberVN(swTotal)}
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 text-center font-mono align-middle">
-                          {diff === 0 ? (
-                            <span className="text-emerald-800">0</span>
-                          ) : diff > 0 ? (
-                            <span className="text-blue-800 font-semibold">
-                              +{formatNumberVN(diff)}
-                            </span>
-                          ) : (
-                            <span className="text-amber-800 font-semibold">
-                              {formatNumberVN(diff)}
-                            </span>
-                          )}
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 align-middle text-sm">
-                          {report.softwareDeploymentNotes ||
-                            'Đã đồng bộ sĩ số và điểm danh trên phần mềm.'}
-                        </td>
-                        <td className="border border-slate-900 px-2.5 py-2 align-middle text-sm">
-                          {report.generalNotes}
-                        </td>
-                      </tr>
-                    );
-                  })
-                ) : (
-                  <tr>
-                    <td
-                      colSpan={8}
-                      className="border border-slate-900 px-4 py-8 text-center font-sans text-sm text-slate-500"
-                    >
-                      Chưa có cơ sở nào nộp báo cáo trong ngày {formattedDate}.
-                    </td>
-                  </tr>
                 )}
               </tbody>
+
+              {/* System-wide Totals Footer Row */}
+              <tfoot>
+                <tr className="bg-slate-100 font-bold text-slate-950">
+                  <td className="border border-slate-900 px-2 py-2 text-left">
+                    TỔNG TOÀN HỆ THỐNG ({paddedReportCount}/{String(activeBranches.length).padStart(2, '0')} CS)
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {formatNumberVN(totalAttending)}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {formatNumberVN(totalAbsent)}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwPresent) : '—'}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwMakeup) : '—'}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {hasAnyRichSoftwareMetrics
+                      ? formatNumberVN(sumSwAttending)
+                      : formatNumberVN(totalSoftwareStudents)}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '0'}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {totalAttendingDiff !== null
+                      ? formatSignedDiffVN(totalAttendingDiff)
+                      : formatSignedDiffVN(-totalSoftwareDiff)}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {totalAbsentDiff !== null ? formatSignedDiffVN(totalAbsentDiff) : '—'}
+                  </td>
+                  <td colSpan={3} className="border border-slate-900 px-2 py-2 text-left text-xs font-normal">
+                    Tổng thực tế: <strong className="font-mono">{formatNumberVN(totalActualStudents)}</strong> · Tổng ghi nhận PM:{' '}
+                    <strong className="font-mono">{formatNumberVN(totalSoftwareStudents)}</strong>
+                  </td>
+                </tr>
+              </tfoot>
             </table>
           </div>
         </div>
 
-        {/* SECTION III: TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LƯỢNG HỌC SINH */}
-        <div className="mb-5 sm:mb-6">
+        {/* SECTION III: TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH */}
+        <div className="mb-6 sm:mb-7">
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-1.5">
-            III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LƯỢNG HỌC SINH
+            III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH
           </h2>
           <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed">
             {sectionSoftwareText}
@@ -1015,7 +1401,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         </div>
 
         {/* SECTION IV: VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO */}
-        <div className="mb-5 sm:mb-6">
+        <div className="mb-6 sm:mb-7">
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-1.5">
             IV. VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO
           </h2>

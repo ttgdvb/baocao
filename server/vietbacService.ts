@@ -1,0 +1,720 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import {
+  AttendanceDailyRecord,
+  AttendanceSnapshot,
+  IntegrationConfigStatus,
+  RawCalendarSession,
+  RemoteBranchItem,
+  aggregateCalendarSessions,
+} from '../src/types';
+
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const CONFIG_FILE = path.join(DATA_DIR, 'integration_config.json');
+const ATTENDANCE_FILE = path.join(DATA_DIR, 'attendance_daily.json');
+
+interface StoredIntegrationConfig {
+  apiUrl: string;
+  username: string;
+  password: string;
+  syncIntervalSec: number;
+  serverSecret: string;
+  connectionStatus: 'connected' | 'disconnected' | 'error' | 'not_configured';
+  connectedUser: {
+    id?: string | number;
+    username?: string;
+    fullName?: string;
+    role?: string;
+  } | null;
+  lastSuccessSyncAt: string | null;
+  lastErrorAt: string | null;
+  lastErrorReason: string | null;
+}
+
+export interface SyncRequestBranch {
+  branchCode: string;
+  branchName?: string;
+  attendanceBranchId?: string;
+  attendanceBranchName?: string;
+}
+
+export interface SyncBranchResult {
+  branchCode: string;
+  status: 'synced' | 'stale' | 'error' | 'unlinked' | 'not_configured';
+  record: AttendanceDailyRecord | null;
+  errorMessage?: string;
+}
+
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
+
+export class VietBacConnectorService {
+  private config: StoredIntegrationConfig;
+  private cookieJar: Map<string, string> = new Map();
+  private clientId: string = crypto.randomUUID();
+  private loginInFlight: Promise<void> | null = null;
+  private inFlightSyncs: Map<string, Promise<SyncBranchResult>> = new Map();
+  private attendanceCache: Map<string, AttendanceDailyRecord> = new Map();
+  private remoteBranchesCache: { items: RemoteBranchItem[]; fetchedAt: number } | null = null;
+
+  // Optional custom fetch injection for unit/integration tests
+  private customFetch: typeof fetch;
+
+  constructor(options?: { customFetch?: typeof fetch; skipDiskLoad?: boolean }) {
+    this.customFetch = options?.customFetch || globalThis.fetch.bind(globalThis);
+    this.config = {
+      apiUrl: (process.env.VIETBAC_API_URL || 'https://app.giaoducvietbac.edu.vn').replace(/\/+$/, ''),
+      username: process.env.VIETBAC_API_USERNAME || '',
+      password: process.env.VIETBAC_API_PASSWORD || '',
+      syncIntervalSec: Math.max(15, parseInt(process.env.VIETBAC_SYNC_INTERVAL_SEC || '60', 10) || 60),
+      serverSecret: crypto.randomBytes(32).toString('hex'),
+      connectionStatus: 'not_configured',
+      connectedUser: null,
+      lastSuccessSyncAt: null,
+      lastErrorAt: null,
+      lastErrorReason: null,
+    };
+
+    if (!options?.skipDiskLoad) {
+      this.loadFromDisk();
+    }
+    if (this.config.username && this.config.password && this.config.connectionStatus === 'not_configured') {
+      this.config.connectionStatus = 'disconnected';
+    }
+  }
+
+  private loadFromDisk(): void {
+    try {
+      ensureDataDir();
+      if (fs.existsSync(CONFIG_FILE)) {
+        const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+        this.config = {
+          ...this.config,
+          apiUrl: (raw.apiUrl || this.config.apiUrl).replace(/\/+$/, ''),
+          username: raw.username ?? this.config.username,
+          password: raw.password ?? this.config.password,
+          syncIntervalSec: Math.max(15, Number(raw.syncIntervalSec) || 60),
+          serverSecret: raw.serverSecret || this.config.serverSecret,
+          connectionStatus: raw.connectionStatus || this.config.connectionStatus,
+          connectedUser: raw.connectedUser || null,
+          lastSuccessSyncAt: raw.lastSuccessSyncAt || null,
+          lastErrorAt: raw.lastErrorAt || null,
+          lastErrorReason: raw.lastErrorReason || null,
+        };
+      }
+      if (fs.existsSync(ATTENDANCE_FILE)) {
+        const rawRecords = JSON.parse(fs.readFileSync(ATTENDANCE_FILE, 'utf8'));
+        if (rawRecords && typeof rawRecords === 'object') {
+          for (const [key, val] of Object.entries(rawRecords)) {
+            if (val && typeof val === 'object') {
+              this.attendanceCache.set(key, val as AttendanceDailyRecord);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt disk files on startup
+    }
+  }
+
+  private saveConfigToDisk(): void {
+    try {
+      ensureDataDir();
+      fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.config, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+    } catch {
+      // Ignore write error in read-only environments
+    }
+  }
+
+  private saveAttendanceToDisk(): void {
+    try {
+      ensureDataDir();
+      const obj: Record<string, AttendanceDailyRecord> = {};
+      for (const [k, v] of this.attendanceCache.entries()) {
+        obj[k] = v;
+      }
+      fs.writeFileSync(ATTENDANCE_FILE, JSON.stringify(obj, null, 2), 'utf8');
+    } catch {
+      // Ignore write error
+    }
+  }
+
+  /**
+   * Returns sanitized integration config & status for Admin UI (never exposes password or cookies).
+   */
+  public getPublicStatus(): IntegrationConfigStatus {
+    return {
+      apiUrl: this.config.apiUrl,
+      username: this.config.username,
+      hasPassword: Boolean(this.config.password && this.config.password.length > 0),
+      syncIntervalSec: this.config.syncIntervalSec,
+      connectionStatus: this.config.connectionStatus,
+      connectedUser: this.config.connectedUser,
+      lastSuccessSyncAt: this.config.lastSuccessSyncAt,
+      lastErrorAt: this.config.lastErrorAt,
+      lastErrorReason: this.config.lastErrorReason,
+    };
+  }
+
+  /**
+   * Updates connection settings (Admin only). If password is empty/omitted, retains existing saved password.
+   */
+  public updateConfig(input: {
+    apiUrl?: string;
+    username?: string;
+    password?: string;
+    syncIntervalSec?: number;
+  }): IntegrationConfigStatus {
+    if (typeof input.apiUrl === 'string' && input.apiUrl.trim()) {
+      this.config.apiUrl = input.apiUrl.trim().replace(/\/+$/, '');
+    }
+    if (typeof input.username === 'string') {
+      const nextUser = input.username.trim();
+      if (nextUser !== this.config.username) {
+        this.cookieJar.clear();
+      }
+      this.config.username = nextUser;
+    }
+    if (typeof input.password === 'string' && input.password.length > 0) {
+      this.config.password = input.password;
+      this.cookieJar.clear();
+    }
+    if (typeof input.syncIntervalSec === 'number' && !isNaN(input.syncIntervalSec)) {
+      this.config.syncIntervalSec = Math.max(15, Math.min(3600, Math.round(input.syncIntervalSec)));
+    }
+
+    if (!this.config.username || !this.config.password) {
+      this.config.connectionStatus = 'not_configured';
+    } else if (this.config.connectionStatus === 'not_configured') {
+      this.config.connectionStatus = 'disconnected';
+    }
+
+    this.saveConfigToDisk();
+    return this.getPublicStatus();
+  }
+
+  private signSnapshot(snap: Omit<AttendanceSnapshot, 'signature'>): string {
+    const payload = [
+      snap.attendanceBranchId,
+      snap.present,
+      snap.makeup,
+      snap.totalAttending,
+      snap.absent,
+      snap.excusedAbsent,
+      snap.unreachable,
+      snap.supplementary,
+      snap.unmarkedCount,
+      snap.totalRecorded,
+      snap.dueSessions,
+      snap.markedSessions,
+      snap.partialSessions,
+      snap.missedSessions,
+      snap.upcomingSessions,
+      snap.syncedAt,
+    ].join('|');
+
+    return crypto
+      .createHmac('sha256', this.config.serverSecret)
+      .update(payload)
+      .digest('hex')
+      .slice(0, 48);
+  }
+
+  private extractAndStoreCookies(res: Response): void {
+    const headersAny = res.headers as unknown as {
+      getSetCookie?: () => string[];
+      get: (name: string) => string | null;
+    };
+
+    let setCookies: string[] = [];
+    if (typeof headersAny.getSetCookie === 'function') {
+      setCookies = headersAny.getSetCookie();
+    } else {
+      const raw = res.headers.get('set-cookie');
+      if (raw) {
+        setCookies = raw.split(/,(?=\s*[a-zA-Z0-9_-]+=)/);
+      }
+    }
+
+    for (const cookieStr of setCookies) {
+      const firstPart = cookieStr.split(';')[0]?.trim();
+      if (!firstPart) continue;
+      const eqIdx = firstPart.indexOf('=');
+      if (eqIdx > 0) {
+        const name = firstPart.slice(0, eqIdx).trim();
+        const val = firstPart.slice(eqIdx + 1).trim();
+        if (val === '' || cookieStr.toLowerCase().includes('max-age=0')) {
+          this.cookieJar.delete(name);
+        } else {
+          this.cookieJar.set(name, val);
+        }
+      }
+    }
+  }
+
+  private buildCookieHeader(): string {
+    const parts: string[] = [];
+    for (const [k, v] of this.cookieJar.entries()) {
+      parts.push(`${k}=${v}`);
+    }
+    return parts.join('; ');
+  }
+
+  private buildHeaders(extra?: Record<string, string>): Record<string, string> {
+    const baseUrl = this.config.apiUrl;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      Origin: baseUrl,
+      Referer: `${baseUrl}/`,
+      'X-Client-Id': this.clientId,
+      ...extra,
+    };
+    const cookieStr = this.buildCookieHeader();
+    if (cookieStr) {
+      headers.Cookie = cookieStr;
+    }
+    return headers;
+  }
+
+  /**
+   * Performs login to `POST /api/auth/login` and stores session cookies.
+   * Deduplicates concurrent login calls via `loginInFlight`.
+   */
+  public async login(forceNew = false): Promise<void> {
+    if (!this.config.username || !this.config.password) {
+      this.config.connectionStatus = 'not_configured';
+      this.config.lastErrorAt = new Date().toISOString();
+      this.config.lastErrorReason = 'Chưa cấu hình tài khoản hoặc mật khẩu kết nối API.';
+      this.saveConfigToDisk();
+      throw new Error(this.config.lastErrorReason);
+    }
+
+    if (this.loginInFlight && !forceNew) {
+      return this.loginInFlight;
+    }
+
+    const doLogin = async () => {
+      const loginUrl = `${this.config.apiUrl}/api/auth/login`;
+      let res: Response;
+      try {
+        res = await this.customFetch(loginUrl, {
+          method: 'POST',
+          headers: this.buildHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            username: this.config.username,
+            password: this.config.password,
+          }),
+        });
+      } catch (err) {
+        const msg = `Không thể kết nối tới máy chủ ${this.config.apiUrl}: ${
+          err instanceof Error ? err.message : 'Lỗi mạng'
+        }`;
+        this.recordFailure(msg);
+        throw new Error(msg);
+      }
+
+      this.extractAndStoreCookies(res);
+
+      let payload: any = null;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+
+      if (!res.ok) {
+        const apiMsg =
+          payload?.error?.message ||
+          payload?.message ||
+          `Đăng nhập thất bại (HTTP ${res.status})`;
+        this.recordFailure(apiMsg);
+        throw new Error(apiMsg);
+      }
+
+      const userObj = payload?.data || payload?.user || payload;
+      this.config.connectionStatus = 'connected';
+      this.config.connectedUser = userObj
+        ? {
+            id: userObj.id,
+            username: userObj.username || this.config.username,
+            fullName: userObj.fullName || userObj.name || this.config.username,
+            role: userObj.role,
+          }
+        : { username: this.config.username };
+      this.config.lastErrorReason = null;
+      this.saveConfigToDisk();
+    };
+
+    this.loginInFlight = doLogin().finally(() => {
+      this.loginInFlight = null;
+    });
+
+    return this.loginInFlight;
+  }
+
+  private recordFailure(reason: string): void {
+    this.config.connectionStatus = 'error';
+    this.config.lastErrorAt = new Date().toISOString();
+    this.config.lastErrorReason = reason;
+    this.saveConfigToDisk();
+  }
+
+  private recordSuccess(): void {
+    this.config.connectionStatus = 'connected';
+    this.config.lastSuccessSyncAt = new Date().toISOString();
+    this.config.lastErrorReason = null;
+    this.saveConfigToDisk();
+  }
+
+  /**
+   * Executes an authenticated GET/POST request against the Viet Bac API.
+   * Automatically logs in if no session cookies exist, and automatically re-logs in once on HTTP 401.
+   */
+  public async requestApi<T = any>(
+    endpointPath: string,
+    options?: {
+      method?: string;
+      branchId?: string;
+      body?: any;
+    },
+    allowRetry401 = true
+  ): Promise<T> {
+    if (this.cookieJar.size === 0) {
+      await this.login();
+    }
+
+    const url = `${this.config.apiUrl}${endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`}`;
+    const extraHeaders: Record<string, string> = {};
+    if (options?.branchId !== undefined && options.branchId !== '') {
+      extraHeaders['X-Branch-Id'] = String(options.branchId);
+    }
+    if (options?.body !== undefined) {
+      extraHeaders['Content-Type'] = 'application/json';
+    }
+
+    let res: Response;
+    try {
+      res = await this.customFetch(url, {
+        method: options?.method || 'GET',
+        headers: this.buildHeaders(extraHeaders),
+        body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+    } catch (err) {
+      const msg = `Lỗi kết nối mạng tới ${this.config.apiUrl}: ${
+        err instanceof Error ? err.message : 'Timeout/Network error'
+      }`;
+      this.recordFailure(msg);
+      throw new Error(msg);
+    }
+
+    this.extractAndStoreCookies(res);
+
+    if (res.status === 401 && allowRetry401) {
+      this.cookieJar.clear();
+      await this.login(true);
+      return this.requestApi<T>(endpointPath, options, false);
+    }
+
+    let payload: any = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+
+    if (!res.ok) {
+      const errMsg =
+        payload?.error?.message ||
+        payload?.message ||
+        `Lỗi máy chủ API (${endpointPath} trả về HTTP ${res.status})`;
+      this.recordFailure(errMsg);
+      throw new Error(errMsg);
+    }
+
+    return (payload?.data !== undefined ? payload.data : payload) as T;
+  }
+
+  /**
+   * Tests connection by performing a fresh login, verifying `/api/auth/me`, and loading `/api/branches`.
+   */
+  public async testConnection(override?: {
+    apiUrl?: string;
+    username?: string;
+    password?: string;
+    syncIntervalSec?: number;
+  }): Promise<{
+    ok: boolean;
+    status: IntegrationConfigStatus;
+    branchesCount?: number;
+    message: string;
+  }> {
+    if (override) {
+      this.updateConfig(override);
+    }
+    try {
+      this.cookieJar.clear();
+      await this.login(true);
+      const me = await this.requestApi<any>('/api/auth/me');
+      if (me && (me.username || me.id)) {
+        this.config.connectedUser = {
+          id: me.id,
+          username: me.username || this.config.username,
+          fullName: me.fullName || me.name || me.username,
+          role: me.role,
+        };
+      }
+      const branches = await this.fetchRemoteBranches(true);
+      this.recordSuccess();
+      return {
+        ok: true,
+        status: this.getPublicStatus(),
+        branchesCount: branches.length,
+        message: `Kết nối thành công tới ${this.config.apiUrl} (Tài khoản: ${
+          this.config.connectedUser?.fullName || this.config.username
+        }, tìm thấy ${branches.length} cơ sở).`,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Lỗi kết nối không xác định.';
+      this.recordFailure(reason);
+      return {
+        ok: false,
+        status: this.getPublicStatus(),
+        message: reason,
+      };
+    }
+  }
+
+  /**
+   * Fetches list of branches from `GET /api/branches`.
+   */
+  public async fetchRemoteBranches(forceRefresh = false): Promise<RemoteBranchItem[]> {
+    if (
+      !forceRefresh &&
+      this.remoteBranchesCache &&
+      Date.now() - this.remoteBranchesCache.fetchedAt < 60_000
+    ) {
+      return this.remoteBranchesCache.items;
+    }
+
+    const data = await this.requestApi<any>('/api/branches');
+    const rawList: any[] = Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data)
+      ? data
+      : Array.isArray(data?.branches)
+      ? data.branches
+      : [];
+
+    const items: RemoteBranchItem[] = rawList
+      .filter((item) => item && item.id !== undefined && item.id !== null)
+      .map((item) => ({
+        id: String(item.id),
+        name: String(item.name || item.branchName || item.title || `Cơ sở #${item.id}`),
+        code: item.code ? String(item.code) : undefined,
+      }));
+
+    this.remoteBranchesCache = {
+      items,
+      fetchedAt: Date.now(),
+    };
+    this.recordSuccess();
+    return items;
+  }
+
+  /**
+   * Returns cached attendance records for a specific reportDate across all branches.
+   */
+  public getCachedRecordsForDate(reportDate: string): Record<string, AttendanceDailyRecord> {
+    const result: Record<string, AttendanceDailyRecord> = {};
+    for (const record of this.attendanceCache.values()) {
+      if (record.reportDate === reportDate) {
+        result[record.branchCode] = record;
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Returns a single cached record for (reportDate, branchCode) if present.
+   */
+  public getCachedRecord(reportDate: string, branchCode: string): AttendanceDailyRecord | null {
+    return this.attendanceCache.get(`${reportDate}_${branchCode}`) || null;
+  }
+
+  /**
+   * Syncs attendance for a single branch on a given reportDate.
+   * - Uses `attendanceBranchId` strictly in header `X-Branch-Id`.
+   * - Deduplicates concurrent in-flight requests for the same (reportDate, branchCode, attendanceBranchId).
+   * - Uses TTL cache based on `syncIntervalSec` unless `forceRefresh === true`.
+   * - On failure, retains last known good cached record marked as `isStale: true` and never overwrites with 0.
+   */
+  public async syncBranchAttendance(params: {
+    branchCode: string;
+    branchName?: string;
+    attendanceBranchId?: string;
+    attendanceBranchName?: string;
+    reportDate: string;
+    forceRefresh?: boolean;
+  }): Promise<SyncBranchResult> {
+    const {
+      branchCode,
+      branchName,
+      attendanceBranchId,
+      attendanceBranchName,
+      reportDate,
+      forceRefresh = false,
+    } = params;
+
+    const recordId = `${reportDate}_${branchCode}`;
+    const trimmedBranchId = attendanceBranchId?.trim();
+
+    if (!trimmedBranchId) {
+      return {
+        branchCode,
+        status: 'unlinked',
+        record: null,
+        errorMessage: 'Cơ sở chưa được liên kết với ID trên phần mềm điểm danh.',
+      };
+    }
+
+    const existingCached = this.attendanceCache.get(recordId) || null;
+
+    if (!this.config.username || !this.config.password) {
+      if (existingCached) {
+        const staleRecord: AttendanceDailyRecord = {
+          ...existingCached,
+          isStale: true,
+          syncStatus: 'stale',
+          errorMessage: 'Chưa cấu hình tài khoản kết nối API trên máy chủ.',
+        };
+        return {
+          branchCode,
+          status: 'stale',
+          record: staleRecord,
+          errorMessage: staleRecord.errorMessage,
+        };
+      }
+      return {
+        branchCode,
+        status: 'not_configured',
+        record: null,
+        errorMessage: 'Chưa cấu hình tài khoản kết nối API trên máy chủ.',
+      };
+    }
+
+    // Check freshness in cache if not forcing refresh
+    if (
+      !forceRefresh &&
+      existingCached &&
+      existingCached.attendanceBranchId === trimmedBranchId &&
+      existingCached.syncStatus === 'synced' &&
+      !existingCached.isStale
+    ) {
+      const syncedTime = new Date(existingCached.syncedAt).getTime();
+      const ttlMs = Math.min(this.config.syncIntervalSec, 60) * 1000;
+      if (!isNaN(syncedTime) && Date.now() - syncedTime < ttlMs) {
+        return {
+          branchCode,
+          status: 'synced',
+          record: existingCached,
+        };
+      }
+    }
+
+    const inFlightKey = `${recordId}_${trimmedBranchId}`;
+    if (this.inFlightSyncs.has(inFlightKey)) {
+      return this.inFlightSyncs.get(inFlightKey)!;
+    }
+
+    const syncTask = (async (): Promise<SyncBranchResult> => {
+      try {
+        const endpoint = `/api/class-sessions/calendar?from=${encodeURIComponent(
+          reportDate
+        )}&to=${encodeURIComponent(reportDate)}`;
+
+        const data = await this.requestApi<any>(endpoint, {
+          branchId: trimmedBranchId,
+        });
+
+        const rawSessions: RawCalendarSession[] = Array.isArray(data?.sessions)
+          ? data.sessions
+          : Array.isArray(data)
+          ? data
+          : [];
+
+        const nowISO = new Date().toISOString();
+        const snapshotBase = aggregateCalendarSessions(
+          rawSessions,
+          reportDate,
+          trimmedBranchId,
+          nowISO
+        );
+        const signature = this.signSnapshot(snapshotBase);
+
+        const record: AttendanceDailyRecord = {
+          ...snapshotBase,
+          signature,
+          id: recordId,
+          reportDate,
+          branchCode,
+          branchName,
+          attendanceBranchName,
+          isStale: false,
+          updatedAt: nowISO,
+        };
+
+        this.attendanceCache.set(recordId, record);
+        this.saveAttendanceToDisk();
+        this.recordSuccess();
+
+        return {
+          branchCode,
+          status: 'synced',
+          record,
+        };
+      } catch (err) {
+        const errMsg =
+          err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu điểm danh.';
+        this.recordFailure(errMsg);
+
+        // Preserve previous cached record if available; NEVER replace with 0
+        if (existingCached && existingCached.attendanceBranchId === trimmedBranchId) {
+          const staleRecord: AttendanceDailyRecord = {
+            ...existingCached,
+            isStale: true,
+            syncStatus: 'stale',
+            errorMessage: errMsg,
+          };
+          this.attendanceCache.set(recordId, staleRecord);
+          return {
+            branchCode,
+            status: 'stale',
+            record: staleRecord,
+            errorMessage: errMsg,
+          };
+        }
+
+        return {
+          branchCode,
+          status: 'error',
+          record: null,
+          errorMessage: errMsg,
+        };
+      } finally {
+        this.inFlightSyncs.delete(inFlightKey);
+      }
+    })();
+
+    this.inFlightSyncs.set(inFlightKey, syncTask);
+    return syncTask;
+  }
+}
+
+export const vietBacService = new VietBacConnectorService();

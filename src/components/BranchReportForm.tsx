@@ -1,17 +1,34 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { User } from 'firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  AttendanceDailyRecord,
+  AttendanceSnapshot,
   BranchConfig,
   DailyReport,
+  evaluateReconciliation,
+  formatDateTimeVN,
   formatDateVN,
   formatNumberVN,
+  formatSignedDiffVN,
   getActualTotalStudents,
-  getSoftwareStudentCount,
   getTodayISO,
+  hasAttendanceChangedSinceSnapshot,
 } from '../types';
-import { Check, FileEdit, Send, AlertCircle } from 'lucide-react';
+import { syncAttendanceForBranches } from '../services/attendanceApi';
+import {
+  Check,
+  FileEdit,
+  Send,
+  AlertCircle,
+  RefreshCw,
+  AlertTriangle,
+  Link2Off,
+  CheckCircle2,
+  Clock,
+  History,
+} from 'lucide-react';
 
 interface BranchReportFormProps {
   user: User;
@@ -19,6 +36,8 @@ interface BranchReportFormProps {
   onDateChange: (date: string) => void;
   branches: BranchConfig[];
   reportsForDate: DailyReport[];
+  attendanceByBranch: Record<string, AttendanceDailyRecord>;
+  onAttendanceUpdated: (records: Record<string, AttendanceDailyRecord>) => void;
   preselectedBranchCode?: string;
   onSuccessSubmit?: () => void;
 }
@@ -29,6 +48,8 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
   onDateChange,
   branches,
   reportsForDate,
+  attendanceByBranch,
+  onAttendanceUpdated,
   preselectedBranchCode,
   onSuccessSubmit,
 }) => {
@@ -36,9 +57,16 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
   const [branchCode, setBranchCode] = useState<string>(
     preselectedBranchCode || (activeBranches[0]?.branchCode ?? 'lam-thao')
   );
+
+  // Group A: Actual figures entered by manager
   const [attendingCount, setAttendingCount] = useState<string>('');
   const [absentCount, setAbsentCount] = useState<string>('');
-  const [softwareStudentCount, setSoftwareStudentCount] = useState<string>('');
+
+  // Discrepancy explanation (Mandatory when Group A and Group B differ)
+  const [discrepancyReason, setDiscrepancyReason] = useState<string>('');
+  const [remediationPlan, setRemediationPlan] = useState<string>('');
+
+  // Narrative fields
   const [softwareDeploymentNotes, setSoftwareDeploymentNotes] = useState<string>(
     'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
   );
@@ -52,8 +80,13 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
   const [hasUrgentIssue, setHasUrgentIssue] = useState<boolean>(false);
   const [authorName, setAuthorName] = useState<string>(user.displayName || 'Quản lý cơ sở');
 
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [feedbackMsg, setFeedbackMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (preselectedBranchCode) {
@@ -61,20 +94,69 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     }
   }, [preselectedBranchCode]);
 
+  const selectedBranchObj = branches.find((b) => b.branchCode === branchCode) || null;
   const existingReport = reportsForDate.find((r) => r.branchCode === branchCode);
+  const liveRecord = attendanceByBranch[branchCode] || null;
 
+  // Trigger automated attendance sync for the selected branch & date
+  const triggerBranchSync = useCallback(
+    async (forceRefresh = false): Promise<AttendanceDailyRecord | null> => {
+      if (!selectedBranchObj) return null;
+      if (!selectedBranchObj.attendanceBranchId) {
+        setSyncError(null);
+        return null;
+      }
+
+      setIsSyncing(true);
+      setSyncError(null);
+      try {
+        const res = await syncAttendanceForBranches({
+          reportDate: selectedDate,
+          branches: [selectedBranchObj],
+          forceRefresh,
+          requireBranchAuth: false,
+        });
+        if (res.recordsByBranch) {
+          onAttendanceUpdated(res.recordsByBranch);
+        }
+        const branchRes = res.results?.find((r) => r.branchCode === branchCode);
+        if (branchRes && (branchRes.status === 'error' || branchRes.status === 'stale')) {
+          setSyncError(branchRes.errorMessage || 'Không thể làm mới dữ liệu điểm danh từ máy chủ.');
+        } else if (branchRes && branchRes.status === 'not_configured') {
+          setSyncError(branchRes.errorMessage || 'Admin chưa cấu hình tài khoản kết nối API.');
+        }
+        return branchRes?.record || res.recordsByBranch?.[branchCode] || null;
+      } catch (err) {
+        setSyncError(
+          err instanceof Error ? err.message : 'Lỗi kết nối khi tải dữ liệu điểm danh.'
+        );
+        return attendanceByBranch[branchCode] || null;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [selectedBranchObj, selectedDate, branchCode, onAttendanceUpdated, attendanceByBranch]
+  );
+
+  // Sync automatically on open, when branchCode changes, or when selectedDate changes, plus 60s interval
+  useEffect(() => {
+    triggerBranchSync(false);
+    const intervalId = window.setInterval(() => {
+      triggerBranchSync(false);
+    }, 60_000);
+    return () => window.clearInterval(intervalId);
+  }, [branchCode, selectedDate, selectedBranchObj?.attendanceBranchId]);
+
+  // Populate form state when switching branch/date or loading existing report
   useEffect(() => {
     if (existingReport) {
-      const actualTotal = getActualTotalStudents(existingReport);
-      const swCount = getSoftwareStudentCount(existingReport);
       setAttendingCount(String(existingReport.attendingCount));
       setAbsentCount(String(existingReport.absentCount));
-      setSoftwareStudentCount(String(swCount));
+      setDiscrepancyReason(existingReport.discrepancyReason || '');
+      setRemediationPlan(existingReport.remediationPlan || '');
       setSoftwareDeploymentNotes(
         existingReport.softwareDeploymentNotes ||
-          (swCount === actualTotal
-            ? 'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
-            : 'Đang rà soát và đồng bộ bổ sung sĩ số học sinh lên phần mềm.')
+          'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
       );
       setGeneralNotes(existingReport.generalNotes);
       setTeacherWorkNotes(existingReport.teacherWorkNotes);
@@ -82,10 +164,10 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       setHasUrgentIssue(existingReport.hasUrgentIssue);
       setAuthorName(existingReport.authorName || user.displayName || 'Quản lý cơ sở');
     } else {
-      const selectedBranchObj = branches.find((b) => b.branchCode === branchCode);
       setAttendingCount('');
       setAbsentCount('0');
-      setSoftwareStudentCount('');
+      setDiscrepancyReason('');
+      setRemediationPlan('');
       setSoftwareDeploymentNotes('Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.');
       setGeneralNotes('Không phát sinh theo phiếu báo cáo.');
       setTeacherWorkNotes('Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.');
@@ -98,19 +180,42 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     setFeedbackMsg(null);
   }, [branchCode, selectedDate, existingReport?.id]);
 
-  const parsedAttendingPreview = parseInt(attendingCount, 10) || 0;
-  const parsedAbsentPreview = parseInt(absentCount, 10) || 0;
-  const totalActualStudentsPreview = parsedAttendingPreview + parsedAbsentPreview;
-  const parsedSoftwarePreview =
-    softwareStudentCount.trim() === ''
-      ? totalActualStudentsPreview
-      : parseInt(softwareStudentCount, 10) || 0;
-  const diffSoftwareVsActual = parsedSoftwarePreview - totalActualStudentsPreview;
+  const parsedAttendingOrNull =
+    attendingCount.trim() === '' ? null : parseInt(attendingCount, 10);
+  const parsedAbsentOrNull =
+    absentCount.trim() === '' ? null : parseInt(absentCount, 10);
 
-  const handleSyncSoftwareWithActual = () => {
-    setSoftwareStudentCount(String(totalActualStudentsPreview));
-    setSoftwareDeploymentNotes('Đã đồng bộ 100% sĩ số thực tế lên phần mềm.');
-  };
+  const actualTotalPreview =
+    parsedAttendingOrNull !== null &&
+    !isNaN(parsedAttendingOrNull) &&
+    parsedAbsentOrNull !== null &&
+    !isNaN(parsedAbsentOrNull)
+      ? parsedAttendingOrNull + parsedAbsentOrNull
+      : (parseInt(attendingCount, 10) || 0) + (parseInt(absentCount, 10) || 0);
+
+  // For active form reconciliation, compare against latest liveRecord (or existingReport.attendanceSnapshot if offline)
+  const activeMetricsForForm: AttendanceSnapshot | null =
+    liveRecord || existingReport?.attendanceSnapshot || null;
+
+  const reconciliation = evaluateReconciliation({
+    actualAttending:
+      parsedAttendingOrNull !== null && !isNaN(parsedAttendingOrNull)
+        ? parsedAttendingOrNull
+        : null,
+    actualAbsent:
+      parsedAbsentOrNull !== null && !isNaN(parsedAbsentOrNull)
+        ? parsedAbsentOrNull
+        : null,
+    branch: selectedBranchObj,
+    liveAttendance: liveRecord,
+    savedSnapshot: liveRecord ? null : existingReport?.attendanceSnapshot || null,
+    connectionError: Boolean(syncError && !activeMetricsForForm),
+  });
+
+  const snapshotChangedAfterSubmit = hasAttendanceChangedSinceSnapshot(
+    existingReport?.attendanceSnapshot,
+    liveRecord
+  );
 
   const handleQuickPreset = (preset: 'normal' | 'software-pending' | 'has-issue') => {
     if (preset === 'normal') {
@@ -134,6 +239,32 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     }
   };
 
+  const toCleanSnapshot = (src: AttendanceSnapshot | AttendanceDailyRecord): AttendanceSnapshot => {
+    const snap: AttendanceSnapshot = {
+      attendanceBranchId: String(src.attendanceBranchId),
+      present: Math.max(0, Math.round(src.present)),
+      makeup: Math.max(0, Math.round(src.makeup)),
+      totalAttending: Math.max(0, Math.round(src.totalAttending)),
+      absent: Math.max(0, Math.round(src.absent)),
+      excusedAbsent: Math.max(0, Math.round(src.excusedAbsent)),
+      unreachable: Math.max(0, Math.round(src.unreachable)),
+      supplementary: Math.max(0, Math.round(src.supplementary)),
+      unmarkedCount: Math.max(0, Math.round(src.unmarkedCount)),
+      totalRecorded: Math.max(0, Math.round(src.totalRecorded)),
+      dueSessions: Math.max(0, Math.round(src.dueSessions)),
+      markedSessions: Math.max(0, Math.round(src.markedSessions)),
+      partialSessions: Math.max(0, Math.round(src.partialSessions)),
+      missedSessions: Math.max(0, Math.round(src.missedSessions)),
+      upcomingSessions: Math.max(0, Math.round(src.upcomingSessions)),
+      syncStatus: String(src.syncStatus || 'synced').slice(0, 30),
+      syncedAt: String(src.syncedAt || new Date().toISOString()).slice(0, 40),
+    };
+    if (src.signature && src.signature.length >= 16) {
+      snap.signature = src.signature.slice(0, 128);
+    }
+    return snap;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedbackMsg(null);
@@ -149,7 +280,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     if (isNaN(parsedAttending) || parsedAttending < 0 || parsedAttending > 50000) {
       setFeedbackMsg({
         type: 'error',
-        text: 'Vui lòng nhập số lượng học sinh đi học hợp lệ (từ 0 đến 50.000).',
+        text: 'Vui lòng nhập số học sinh đi học thực tế hợp lệ (từ 0 đến 50.000).',
       });
       return;
     }
@@ -157,56 +288,92 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     if (isNaN(parsedAbsent) || parsedAbsent < 0 || parsedAbsent > 50000) {
       setFeedbackMsg({
         type: 'error',
-        text: 'Vui lòng nhập số lượng học sinh xin nghỉ hợp lệ (từ 0 đến 50.000).',
+        text: 'Vui lòng nhập số học sinh nghỉ thực tế hợp lệ (từ 0 đến 50.000).',
       });
       return;
     }
-
-    const actualSum = parsedAttending + parsedAbsent;
-    const parsedSoftware =
-      softwareStudentCount.trim() === '' ? actualSum : parseInt(softwareStudentCount, 10);
-
-    if (isNaN(parsedSoftware) || parsedSoftware < 0 || parsedSoftware > 50000) {
-      setFeedbackMsg({
-        type: 'error',
-        text: 'Vui lòng nhập số lượng học sinh trên phần mềm hợp lệ (từ 0 đến 50.000).',
-      });
-      return;
-    }
-
-    const selectedBranchObj = branches.find((b) => b.branchCode === branchCode);
-    const branchName = (selectedBranchObj?.branchName || branchCode).slice(0, 100);
-    const cleanSoftwareNotes = (
-      softwareDeploymentNotes.trim() ||
-      'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
-    ).slice(0, 1000);
-    const cleanGeneralNotes = (generalNotes.trim() || 'Không phát sinh theo phiếu báo cáo.').slice(
-      0,
-      1000
-    );
-    const cleanTeacherNotes = (
-      teacherWorkNotes.trim() || 'Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.'
-    ).slice(0, 1000);
-    const cleanIssues = (
-      issuesAndProposals.trim() || 'Không có khó khăn hoặc đề xuất mới cần xử lý.'
-    ).slice(0, 1000);
-    const cleanAuthorName = (authorName.trim() || user.displayName || 'Quản lý cơ sở').slice(
-      0,
-      120
-    );
-
-    const docId = `${selectedDate}_${branchCode}`;
-    const docPath = `daily_reports/${docId}`;
 
     setIsSubmitting(true);
     try {
-      const payload = {
+      // Section 8: Automatically refresh attendance data right before submitting the report
+      let latestSynced: AttendanceDailyRecord | null = liveRecord;
+      if (selectedBranchObj?.attendanceBranchId) {
+        const refreshed = await triggerBranchSync(true);
+        if (refreshed) {
+          latestSynced = refreshed;
+        }
+      }
+
+      const finalEval = evaluateReconciliation({
+        actualAttending: parsedAttending,
+        actualAbsent: parsedAbsent,
+        branch: selectedBranchObj,
+        liveAttendance: latestSynced,
+        savedSnapshot: latestSynced ? null : existingReport?.attendanceSnapshot || null,
+      });
+
+      // Section 6: Require discrepancyReason and remediationPlan when there is a discrepancy
+      if (finalEval.requiresExplanation) {
+        if (!discrepancyReason.trim() || !remediationPlan.trim()) {
+          setFeedbackMsg({
+            type: 'error',
+            text: 'Số liệu thực tế đang chênh lệch so với dữ liệu điểm danh trên phần mềm. Vui lòng nhập đầy đủ "Nguyên nhân chênh lệch" và "Phương án xử lý" trước khi gửi báo cáo.',
+          });
+          setIsSubmitting(false);
+          return;
+        }
+      }
+
+      const branchName = (selectedBranchObj?.branchName || branchCode).slice(0, 100);
+      const cleanSoftwareNotes = (
+        softwareDeploymentNotes.trim() ||
+        'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
+      ).slice(0, 1000);
+      const cleanGeneralNotes = (
+        generalNotes.trim() || 'Không phát sinh theo phiếu báo cáo.'
+      ).slice(0, 1000);
+      const cleanTeacherNotes = (
+        teacherWorkNotes.trim() ||
+        'Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.'
+      ).slice(0, 1000);
+      const cleanIssues = (
+        issuesAndProposals.trim() || 'Không có khó khăn hoặc đề xuất mới cần xử lý.'
+      ).slice(0, 1000);
+      const cleanAuthorName = (
+        authorName.trim() || user.displayName || 'Quản lý cơ sở'
+      ).slice(0, 120);
+
+      // Section 9: Preserve original historical attendanceSnapshot if already saved on existingReport,
+      // or attach the newly captured snapshot at submission time.
+      const snapshotToStore: AttendanceSnapshot | undefined = existingReport?.attendanceSnapshot
+        ? existingReport.attendanceSnapshot
+        : latestSynced
+        ? toCleanSnapshot(latestSynced)
+        : undefined;
+
+      const docId = `${selectedDate}_${branchCode}`;
+      const docPath = `daily_reports/${docId}`;
+
+      const payload: Record<string, any> = {
         reportDate: selectedDate,
         branchCode,
         branchName,
         attendingCount: parsedAttending,
         absentCount: parsedAbsent,
-        softwareStudentCount: parsedSoftware,
+        ...(snapshotToStore
+          ? {
+              softwareStudentCount: snapshotToStore.totalRecorded,
+              attendanceSnapshot: snapshotToStore,
+            }
+          : existingReport?.softwareStudentCount !== undefined
+          ? { softwareStudentCount: existingReport.softwareStudentCount }
+          : {}),
+        ...(discrepancyReason.trim()
+          ? { discrepancyReason: discrepancyReason.trim().slice(0, 1000) }
+          : {}),
+        ...(remediationPlan.trim()
+          ? { remediationPlan: remediationPlan.trim().slice(0, 1000) }
+          : {}),
         softwareDeploymentNotes: cleanSoftwareNotes,
         generalNotes: cleanGeneralNotes,
         teacherWorkNotes: cleanTeacherNotes,
@@ -221,7 +388,9 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       await setDoc(doc(db, 'daily_reports', docId), payload);
       setFeedbackMsg({
         type: 'success',
-        text: `Đã lưu phiếu báo cáo cơ sở ${branchName} ngày ${formatDateVN(selectedDate)} lên hệ thống BGĐ.`,
+        text: `Đã lưu phiếu báo cáo và bản chụp đối soát cơ sở ${branchName} ngày ${formatDateVN(
+          selectedDate
+        )} lên hệ thống BGĐ.`,
       });
       if (onSuccessSubmit) {
         onSuccessSubmit();
@@ -230,16 +399,63 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       handleFirestoreError(
         error,
         existingReport ? OperationType.UPDATE : OperationType.CREATE,
-        docPath
+        `daily_reports/${selectedDate}_${branchCode}`
       );
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  const renderReconciliationBadge = () => {
+    switch (reconciliation.status) {
+      case 'matched':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1">
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+            <span>{reconciliation.statusLabel}</span>
+          </span>
+        );
+      case 'mismatched':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-md px-2.5 py-1">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+            <span>{reconciliation.statusLabel}</span>
+          </span>
+        );
+      case 'incomplete_attendance':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded-md px-2.5 py-1">
+            <Clock className="w-3.5 h-3.5 text-blue-700" />
+            <span>{reconciliation.statusLabel}</span>
+          </span>
+        );
+      case 'unlinked':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-300 rounded-md px-2.5 py-1">
+            <Link2Off className="w-3.5 h-3.5 text-slate-600" />
+            <span>{reconciliation.statusLabel}</span>
+          </span>
+        );
+      case 'connection_error':
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-800 bg-red-50 border border-red-200 rounded-md px-2.5 py-1">
+            <AlertCircle className="w-3.5 h-3.5 text-red-700" />
+            <span>{reconciliation.statusLabel}</span>
+          </span>
+        );
+      default:
+        return (
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200 rounded-md px-2.5 py-1">
+            <Clock className="w-3.5 h-3.5 text-slate-500" />
+            <span>{reconciliation.statusLabel}</span>
+          </span>
+        );
+    }
+  };
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-8 items-start">
-      {/* Mobile Quick Branch Selector Grid (Shown on top on mobile, sidebar on desktop) */}
+      {/* Left Sidebar: Quick Branch Selector */}
       <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 pb-3.5 mb-3.5 border-b border-slate-100">
           <div>
@@ -247,7 +463,8 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
               Chọn nhanh cơ sở báo cáo
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Ngày {formatDateVN(selectedDate)} · Đã nộp {reportsForDate.length}/{activeBranches.length} cơ sở
+              Ngày {formatDateVN(selectedDate)} · Đã nộp {reportsForDate.length}/
+              {activeBranches.length} cơ sở
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -269,20 +486,20 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
           </div>
         </div>
 
-        {/* Mobile 2-column button grid (compact on phone) / Desktop vertical list */}
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-1 gap-2 lg:gap-0 lg:divide-y lg:divide-slate-100 lg:border lg:border-slate-200 lg:rounded-lg overflow-hidden">
           {activeBranches.map((branch) => {
             const report = reportsForDate.find((r) => r.branchCode === branch.branchCode);
+            const branchAtt = attendanceByBranch[branch.branchCode] || report?.attendanceSnapshot;
             const isSelected = branch.branchCode === branchCode;
-            const actualCount = report ? getActualTotalStudents(report) : 0;
-            const swCount = report ? getSoftwareStudentCount(report) : 0;
+            const actualCount = report ? getActualTotalStudents(report) : null;
+            const swCount = branchAtt ? branchAtt.totalRecorded : null;
 
             return (
               <button
                 key={branch.branchCode}
                 type="button"
                 onClick={() => setBranchCode(branch.branchCode)}
-                className={`min-h-[48px] w-full text-left px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between rounded-lg lg:rounded-none border lg:border-0 transition-colors cursor-pointer ${
+                className={`min-h-[50px] w-full text-left px-3 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between rounded-lg lg:rounded-none border lg:border-0 transition-colors cursor-pointer ${
                   isSelected
                     ? 'bg-blue-900 text-white border-blue-900 lg:bg-blue-50/90 lg:text-blue-950'
                     : 'bg-slate-50/70 lg:bg-white hover:bg-slate-100 lg:hover:bg-slate-50 text-slate-800 border-slate-200'
@@ -297,9 +514,8 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                       isSelected ? 'text-blue-100 lg:text-slate-600' : 'text-slate-500'
                     }`}
                   >
-                    {report
-                      ? `TT: ${formatNumberVN(actualCount)} · PM: ${formatNumberVN(swCount)}`
-                      : 'Chưa gửi phiếu'}
+                    TT: {actualCount !== null ? formatNumberVN(actualCount) : '—'} · PM:{' '}
+                    {swCount !== null ? formatNumberVN(swCount) : '—'}
                   </div>
                 </div>
 
@@ -307,7 +523,9 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                   {report ? (
                     <span
                       className={`text-[11px] font-medium ${
-                        isSelected ? 'text-emerald-200 lg:text-emerald-700' : 'text-emerald-700'
+                        isSelected
+                          ? 'text-emerald-200 lg:text-emerald-700'
+                          : 'text-emerald-700'
                       }`}
                     >
                       Đã gửi
@@ -328,21 +546,30 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         </div>
       </div>
 
-      {/* Right column: Submission Form */}
+      {/* Right Column: Upgraded Submission & Reconciliation Form */}
       <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 mb-5 border-b border-slate-200">
           <div>
             <div className="text-xs text-slate-500 mb-0.5">
-              Hệ thống giáo dục Chất lượng cao Việt Bắc · Phiếu báo cáo cuối ngày
+              Hệ thống giáo dục Chất lượng cao Việt Bắc · Phiếu báo cáo & Đối soát điểm danh
             </div>
             <h1 className="text-lg sm:text-xl font-bold text-slate-900">
               {existingReport
-                ? `Cập nhật báo cáo: Cơ sở ${branches.find((b) => b.branchCode === branchCode)?.branchName || branchCode}`
-                : `Gửi báo cáo cuối ngày: Cơ sở ${branches.find((b) => b.branchCode === branchCode)?.branchName || branchCode}`}
+                ? `Cập nhật báo cáo: Cơ sở ${selectedBranchObj?.branchName || branchCode}`
+                : `Gửi báo cáo cuối ngày: Cơ sở ${selectedBranchObj?.branchName || branchCode}`}
             </h1>
           </div>
-          <div className="text-xs text-slate-500 font-mono shrink-0">
-            Ngày: {formatDateVN(selectedDate)}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => triggerBranchSync(true)}
+              disabled={isSyncing || !selectedBranchObj?.attendanceBranchId}
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-950 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+              title="Đồng bộ dữ liệu điểm danh mới nhất từ phần mềm"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{isSyncing ? 'Đang đồng bộ...' : 'Làm mới điểm danh'}</span>
+            </button>
           </div>
         </div>
 
@@ -395,114 +622,360 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Attendance & Software Student Comparison */}
-          <div className="p-3.5 sm:p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-slate-800">
-                1. Số liệu học sinh thực tế & đối soát trên phần mềm
-              </h3>
-              <button
-                type="button"
-                onClick={handleSyncSoftwareWithActual}
-                className="text-xs font-medium text-blue-800 hover:underline cursor-pointer"
-              >
-                Gán số trên phần mềm = Tổng thực tế ({formatNumberVN(totalActualStudentsPreview)})
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  HS đi học thực tế <span className="text-red-600">*</span>
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  max={50000}
-                  value={attendingCount}
-                  onChange={(e) => setAttendingCount(e.target.value)}
-                  required
-                  placeholder="VD: 282"
-                  className="min-h-[44px] w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
-                />
+          {/* GROUP A & GROUP B SPLIT PANEL (Section 5) */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* NHÓM A — Số liệu thực tế do quản lý nhập */}
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3.5">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-900">
+                    Nhóm A · Quản lý cơ sở nhập
+                  </div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Số liệu thực tế tại cơ sở
+                  </h3>
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  HS xin nghỉ <span className="text-red-600">*</span>
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  max={50000}
-                  value={absentCount}
-                  onChange={(e) => setAbsentCount(e.target.value)}
-                  required
-                  placeholder="VD: 4"
-                  className="min-h-[44px] w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Số HS đi học thực tế <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={50000}
+                    value={attendingCount}
+                    onChange={(e) => setAttendingCount(e.target.value)}
+                    required
+                    placeholder="VD: 282"
+                    className="min-h-[44px] w-full text-base font-mono font-bold border border-slate-300 rounded-lg px-3 py-2 bg-white text-emerald-900 focus:outline-none focus:border-blue-800"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Số HS nghỉ thực tế <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    max={50000}
+                    value={absentCount}
+                    onChange={(e) => setAbsentCount(e.target.value)}
+                    required
+                    placeholder="VD: 4"
+                    className="min-h-[44px] w-full text-base font-mono font-bold border border-slate-300 rounded-lg px-3 py-2 bg-white text-amber-900 focus:outline-none focus:border-blue-800"
+                  />
+                </div>
               </div>
 
-              <div className="col-span-2 sm:col-span-1">
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Số lượng HS trên phần mềm <span className="text-red-600">*</span>
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min={0}
-                  max={50000}
-                  value={softwareStudentCount}
-                  onChange={(e) => setSoftwareStudentCount(e.target.value)}
-                  placeholder={`Mặc định: ${totalActualStudentsPreview}`}
-                  className="min-h-[44px] w-full text-base font-mono font-semibold border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
-                />
+              <div className="p-3 bg-white border border-slate-200 rounded-lg flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-600">
+                  Tổng số học sinh thực tế (Đi học + Nghỉ):
+                </span>
+                <span className="font-mono font-bold text-base text-slate-950">
+                  {attendingCount.trim() === '' && absentCount.trim() === ''
+                    ? '—'
+                    : `${formatNumberVN(actualTotalPreview)} lượt`}
+                </span>
               </div>
             </div>
 
-            {/* Live Comparison Bar */}
-            <div className="pt-2.5 border-t border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600">
-                <span>
-                  Tổng thực tế:{' '}
-                  <strong className="font-mono text-slate-900">
-                    {formatNumberVN(totalActualStudentsPreview)} HS
-                  </strong>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Trên phần mềm:{' '}
-                  <strong className="font-mono text-slate-900">
-                    {formatNumberVN(parsedSoftwarePreview)} HS
-                  </strong>
-                </span>
-              </div>
-
-              <div className="font-mono font-medium">
-                {diffSoftwareVsActual === 0 ? (
-                  <span className="text-emerald-700">
-                    Đối soát: Khớp 100% (Chênh lệch: 0)
-                  </span>
-                ) : diffSoftwareVsActual < 0 ? (
-                  <span className="text-amber-800">
-                    Đối soát: Phần mềm thiếu {formatNumberVN(Math.abs(diffSoftwareVsActual))} HS ({diffSoftwareVsActual})
+            {/* NHÓM B — Số liệu tự động từ phần mềm (Read-only) */}
+            <div className="p-4 bg-blue-50/40 border border-blue-200/80 rounded-xl space-y-3">
+              <div className="flex items-center justify-between border-b border-blue-200/70 pb-2.5">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-900">
+                    Nhóm B · Tự động từ phần mềm (Chỉ xem)
+                  </div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Dữ liệu điểm danh trên hệ thống
+                  </h3>
+                </div>
+                {selectedBranchObj?.attendanceBranchId ? (
+                  <span className="text-[11px] font-mono text-blue-900 bg-blue-100/80 px-2 py-0.5 rounded">
+                    ID #{selectedBranchObj.attendanceBranchId}
                   </span>
                 ) : (
-                  <span className="text-blue-800">
-                    Đối soát: Phần mềm nhiều hơn +{formatNumberVN(diffSoftwareVsActual)} HS
+                  <span className="text-[11px] font-medium text-amber-800 bg-amber-100 px-2 py-0.5 rounded">
+                    Chưa liên kết ID
                   </span>
                 )}
               </div>
+
+              {!selectedBranchObj?.attendanceBranchId && !activeMetricsForForm ? (
+                <div className="py-5 text-center space-y-1.5 text-xs text-slate-600">
+                  <Link2Off className="w-6 h-6 text-slate-400 mx-auto" />
+                  <div className="font-semibold text-slate-800">Chưa liên kết cơ sở</div>
+                  <p className="text-[11px] text-slate-500">
+                    Quản trị viên cần liên kết cơ sở {selectedBranchObj?.branchName} với ID cơ sở trên phần mềm điểm danh trong mục Danh sách cơ sở.
+                  </p>
+                </div>
+              ) : !activeMetricsForForm ? (
+                <div className="py-5 text-center space-y-1.5 text-xs text-slate-600">
+                  <Clock className="w-6 h-6 text-slate-400 mx-auto" />
+                  <div className="font-semibold text-slate-800">
+                    {syncError ? 'Lỗi kết nối máy chủ điểm danh' : 'Dữ liệu chưa được cập nhật'}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {syncError ||
+                      'Chưa có bản ghi đồng bộ cho cơ sở và ngày báo cáo này. Nhấn "Làm mới điểm danh" để tải lại.'}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="bg-white border border-blue-200/70 rounded-lg p-2">
+                      <div className="text-[11px] text-slate-500">Học chính (C)</div>
+                      <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.present)}
+                      </div>
+                    </div>
+                    <div className="bg-white border border-blue-200/70 rounded-lg p-2">
+                      <div className="text-[11px] text-slate-500">Học bù (B)</div>
+                      <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.makeup)}
+                      </div>
+                    </div>
+                    <div className="bg-emerald-50/80 border border-emerald-200 rounded-lg p-2">
+                      <div className="text-[11px] font-medium text-emerald-800">
+                        Tổng đi học (C+B)
+                      </div>
+                      <div className="font-mono font-bold text-sm text-emerald-950 mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.totalAttending)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-2">
+                      <div className="text-[11px] font-medium text-amber-900">Tổng nghỉ</div>
+                      <div className="font-mono font-bold text-sm text-amber-950 mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.absent)}
+                      </div>
+                      <div className="text-[10px] text-amber-800 mt-0.5">
+                        Phép: {formatNumberVN(activeMetricsForForm.excusedAbsent)} · KLL:{' '}
+                        {formatNumberVN(activeMetricsForForm.unreachable)}
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-blue-200/70 rounded-lg p-2">
+                      <div className="text-[11px] text-slate-500">Tổng đã ghi nhận</div>
+                      <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.totalRecorded)}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">
+                        Tăng cường: {formatNumberVN(activeMetricsForForm.supplementary)}
+                      </div>
+                    </div>
+
+                    <div
+                      className={`border rounded-lg p-2 ${
+                        activeMetricsForForm.unmarkedCount > 0
+                          ? 'bg-red-50/80 border-red-200 text-red-900'
+                          : 'bg-white border-blue-200/70 text-slate-900'
+                      }`}
+                    >
+                      <div className="text-[11px] font-medium">Chưa điểm danh</div>
+                      <div className="font-mono font-bold text-sm mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.unmarkedCount)}
+                      </div>
+                      <div className="text-[10px] opacity-80 mt-0.5">
+                        Sắp diễn ra: {formatNumberVN(activeMetricsForForm.upcomingSessions)} ca
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                    <span>Cập nhật gần nhất:</span>
+                    <span className="font-mono text-slate-700">
+                      {formatDateTimeVN(activeMetricsForForm.syncedAt)}
+                    </span>
+                  </div>
+                </>
+              )}
+
+              {/* Stale Data Warning when API fails but cached data is retained (Section 8) */}
+              {(liveRecord?.isStale || (syncError && activeMetricsForForm)) && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                  <div>
+                    <strong>Cảnh báo dữ liệu chưa mới nhất:</strong> Không thể kết nối máy chủ điểm danh ({liveRecord?.errorMessage || syncError}). Hệ thống đang giữ nguyên số liệu đồng bộ gần nhất lúc{' '}
+                    <span className="font-mono">
+                      {formatDateTimeVN(activeMetricsForForm?.syncedAt)}
+                    </span>
+                    .
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Row 3: Software Deployment & Notes */}
+          {/* Section 9: Post-Submission Attendance Change Warning & Snapshot Comparison */}
+          {snapshotChangedAfterSubmit && existingReport?.attendanceSnapshot && liveRecord && (
+            <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl space-y-2 text-xs text-amber-950">
+              <div className="flex items-center gap-2 font-bold">
+                <History className="w-4 h-4 text-amber-800 shrink-0" />
+                <span>
+                  Cảnh báo: Dữ liệu điểm danh trên phần mềm đã thay đổi sau thời điểm gửi báo cáo!
+                </span>
+              </div>
+              <p className="text-amber-900 leading-relaxed">
+                Bản ghi lịch sử tại thời điểm gửi báo cáo được giữ nguyên không ghi đè. Dưới đây là so sánh giữa số liệu tại thời điểm gửi và số liệu mới nhất trên phần mềm:
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 font-mono text-[11px]">
+                <div className="bg-white border border-amber-200 rounded-lg p-2.5">
+                  <div className="font-sans font-semibold text-slate-700 mb-1">
+                    1. Tại thời điểm gửi báo cáo ({formatDateTimeVN(existingReport.attendanceSnapshot.syncedAt)})
+                  </div>
+                  <div>
+                    Đi học (C+B):{' '}
+                    <strong>{formatNumberVN(existingReport.attendanceSnapshot.totalAttending)}</strong>{' '}
+                    (Học chính C: {existingReport.attendanceSnapshot.present}, Học bù B:{' '}
+                    {existingReport.attendanceSnapshot.makeup}) · Nghỉ:{' '}
+                    <strong>{formatNumberVN(existingReport.attendanceSnapshot.absent)}</strong> · Chưa ĐD:{' '}
+                    <strong>{formatNumberVN(existingReport.attendanceSnapshot.unmarkedCount)}</strong>
+                  </div>
+                </div>
+                <div className="bg-white border border-blue-200 rounded-lg p-2.5">
+                  <div className="font-sans font-semibold text-blue-900 mb-1">
+                    2. Số liệu mới nhất ({formatDateTimeVN(liveRecord.syncedAt)})
+                  </div>
+                  <div>
+                    Đi học (C+B): <strong>{formatNumberVN(liveRecord.totalAttending)}</strong> (Học chính C:{' '}
+                    {liveRecord.present}, Học bù B: {liveRecord.makeup}) · Nghỉ:{' '}
+                    <strong>{formatNumberVN(liveRecord.absent)}</strong> · Chưa ĐD:{' '}
+                    <strong>{formatNumberVN(liveRecord.unmarkedCount)}</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SECTION 6: BẢNG ĐỐI SOÁT SỐ LIỆU TỰ ĐỘNG */}
+          <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                  Bảng đối soát số liệu (Thực tế vs Phần mềm)
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Kiểm tra độc lập số đi học và số nghỉ. Chỉ đánh giá "Số liệu khớp" khi cả số đi học, số nghỉ đều khớp và đã điểm danh đầy đủ.
+                </p>
+              </div>
+              {renderReconciliationBadge()}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-lg flex items-center justify-between">
+                <span className="text-slate-600">Chênh lệch số đi học (TT - PM):</span>
+                <span
+                  className={`font-mono font-bold text-sm ${
+                    reconciliation.attendingDiff === 0
+                      ? 'text-emerald-700'
+                      : reconciliation.attendingDiff === null
+                      ? 'text-slate-400'
+                      : 'text-amber-800'
+                  }`}
+                >
+                  {formatSignedDiffVN(reconciliation.attendingDiff)}
+                </span>
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-lg flex items-center justify-between">
+                <span className="text-slate-600">Chênh lệch số nghỉ (TT - PM):</span>
+                <span
+                  className={`font-mono font-bold text-sm ${
+                    reconciliation.absentDiff === 0
+                      ? 'text-emerald-700'
+                      : reconciliation.absentDiff === null
+                      ? 'text-slate-400'
+                      : 'text-amber-800'
+                  }`}
+                >
+                  {formatSignedDiffVN(reconciliation.absentDiff)}
+                </span>
+              </div>
+
+              <div className="p-3 bg-slate-50 border border-slate-200/80 rounded-lg flex items-center justify-between">
+                <span className="text-slate-600">Chênh lệch tổng số HS:</span>
+                <span
+                  className={`font-mono font-bold text-sm ${
+                    reconciliation.totalDiff === 0
+                      ? 'text-emerald-700'
+                      : reconciliation.totalDiff === null
+                      ? 'text-slate-400'
+                      : 'text-amber-800'
+                  }`}
+                >
+                  {formatSignedDiffVN(reconciliation.totalDiff)}
+                </span>
+              </div>
+            </div>
+
+            {/* Mandatory Discrepancy Reason & Remediation Plan when mismatched */}
+            {(reconciliation.requiresExplanation ||
+              discrepancyReason.trim() !== '' ||
+              remediationPlan.trim() !== '') && (
+              <div className="p-3.5 bg-amber-50/70 border border-amber-200 rounded-lg space-y-3">
+                <div className="text-xs font-semibold text-amber-950 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    Giải trình chênh lệch số liệu điểm danh{' '}
+                    {reconciliation.requiresExplanation ? '(Bắt buộc khi có chênh lệch)' : ''}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-800 mb-1">
+                      Nguyên nhân chênh lệch{' '}
+                      {reconciliation.requiresExplanation && (
+                        <span className="text-red-600">*</span>
+                      )}
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={discrepancyReason}
+                      onChange={(e) => setDiscrepancyReason(e.target.value)}
+                      required={reconciliation.requiresExplanation}
+                      maxLength={1000}
+                      placeholder="VD: Có 02 học sinh mới đi học buổi đầu chưa kịp tạo mã trên phần mềm..."
+                      className="w-full text-xs sm:text-sm border border-amber-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-800 mb-1">
+                      Phương án xử lý{' '}
+                      {reconciliation.requiresExplanation && (
+                        <span className="text-red-600">*</span>
+                      )}
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={remediationPlan}
+                      onChange={(e) => setRemediationPlan(e.target.value)}
+                      required={reconciliation.requiresExplanation}
+                      maxLength={1000}
+                      placeholder="VD: Giáo vụ hoàn tất nhập hồ sơ và điểm danh bổ sung trước 09h00 sáng mai..."
+                      className="w-full text-xs sm:text-sm border border-amber-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Narrative Fields */}
           <div className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-slate-800">
-                2. Công việc triển khai phần mềm & Tình hình hoạt động
+                Công việc triển khai phần mềm & Tình hình hoạt động trong ngày
               </h3>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -621,8 +1094,8 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-100">
             <span className="text-xs text-slate-500">
               {existingReport
-                ? 'Phiếu này đã được gửi trước đó. Nhấn lưu để cập nhật số liệu mới nhất.'
-                : 'Dữ liệu sau khi gửi sẽ tự động cộng dồn vào Báo cáo Tổng hợp BGĐ.'}
+                ? 'Phiếu này đã được gửi trước đó. Nhấn lưu để cập nhật số liệu thực tế và giải trình.'
+                : 'Hệ thống sẽ tự động làm mới điểm danh lần cuối và lưu bản chụp đối soát khi gửi.'}
             </span>
 
             <button
@@ -638,7 +1111,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
               ) : (
                 <>
                   <Send className="w-4 h-4" />
-                  <span>{isSubmitting ? 'Đang gửi báo cáo...' : 'Gửi báo cáo lên BGĐ'}</span>
+                  <span>{isSubmitting ? 'Đang đồng bộ & gửi...' : 'Gửi báo cáo lên BGĐ'}</span>
                 </>
               )}
             </button>

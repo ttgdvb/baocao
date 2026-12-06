@@ -2,7 +2,7 @@
   "entities": {
     "DailyReport": {
       "title": "DailyReport",
-      "description": "Phiếu báo cáo hoạt động cuối ngày của từng cơ sở gửi lên Ban Giám Đốc.",
+      "description": "Phiếu báo cáo hoạt động cuối ngày của từng cơ sở gửi lên Ban Giám Đốc kèm bản chụp đối soát điểm danh phần mềm.",
       "type": "object",
       "properties": {
         "reportDate": {
@@ -31,17 +31,33 @@
         },
         "absentCount": {
           "type": "integer",
-          "description": "Số lượng học sinh xin nghỉ trong ngày (0 - 50000)"
+          "description": "Số lượng học sinh nghỉ thực tế trong ngày (0 - 50000)"
         },
         "softwareStudentCount": {
           "type": "integer",
-          "description": "Số lượng học sinh đã cập nhật / ghi nhận trên phần mềm (0 - 50000)"
+          "description": "Tổng số lượt học sinh đã ghi nhận trên phần mềm (C + B + nghỉ)"
         },
         "softwareDeploymentNotes": {
           "type": "string",
           "description": "Báo cáo tình hình công việc triển khai phần mềm tại cơ sở",
           "minLength": 1,
           "maxLength": 1000
+        },
+        "discrepancyReason": {
+          "type": "string",
+          "description": "Nguyên nhân chênh lệch giữa số liệu thực tế và số liệu điểm danh trên phần mềm",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "remediationPlan": {
+          "type": "string",
+          "description": "Phương án xử lý đối với chênh lệch số liệu điểm danh",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "attendanceSnapshot": {
+          "type": "object",
+          "description": "Bản chụp dữ liệu điểm danh tự động từ phần mềm tại thời điểm gửi báo cáo"
         },
         "generalNotes": {
           "type": "string",
@@ -106,7 +122,7 @@
     },
     "BranchConfig": {
       "title": "BranchConfig",
-      "description": "Danh mục cấu hình cơ sở thuộc Hệ thống Giáo dục Chất lượng cao Việt Bắc.",
+      "description": "Danh mục cấu hình cơ sở thuộc Hệ thống Giáo dục Chất lượng cao Việt Bắc và liên kết ID điểm danh.",
       "type": "object",
       "properties": {
         "branchCode": {
@@ -125,6 +141,24 @@
         "managerName": {
           "type": "string",
           "description": "Tên quản lý phụ trách cơ sở",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "managerEmail": {
+          "type": "string",
+          "description": "Email tài khoản quản lý được phân quyền báo cáo cơ sở (tùy chọn)",
+          "minLength": 3,
+          "maxLength": 150
+        },
+        "attendanceBranchId": {
+          "type": "string",
+          "description": "ID cơ sở tương ứng trên hệ thống điểm danh app.giaoducvietbac.edu.vn",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "attendanceBranchName": {
+          "type": "string",
+          "description": "Tên cơ sở trên hệ thống điểm danh được liên kết",
           "minLength": 1,
           "maxLength": 120
         },
@@ -163,6 +197,117 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AttendanceDaily": {
+      "title": "AttendanceDaily",
+      "description": "Dữ liệu tổng hợp điểm danh tự động từ hệ thống quản lý đào tạo theo ngày và cơ sở (YYYY-MM-DD_branchCode).",
+      "type": "object",
+      "properties": {
+        "reportDate": {
+          "type": "string",
+          "description": "Ngày báo cáo YYYY-MM-DD",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "branchCode": {
+          "type": "string",
+          "description": "Mã cơ sở trên baocao",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "attendanceBranchId": {
+          "type": "string",
+          "description": "ID cơ sở trên hệ thống điểm danh",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "present": {
+          "type": "integer",
+          "description": "Số lượt học sinh có mặt (C)"
+        },
+        "makeup": {
+          "type": "integer",
+          "description": "Số lượt học sinh học bù (B)"
+        },
+        "totalAttending": {
+          "type": "integer",
+          "description": "Tổng số lượt đi học (C + B)"
+        },
+        "absent": {
+          "type": "integer",
+          "description": "Tổng số lượt nghỉ"
+        },
+        "excusedAbsent": {
+          "type": "integer",
+          "description": "Số lượt nghỉ có phép (absent - unreachable)"
+        },
+        "unreachable": {
+          "type": "integer",
+          "description": "Số lượt nghỉ không liên hệ được"
+        },
+        "supplementary": {
+          "type": "integer",
+          "description": "Số lượt học tăng cường"
+        },
+        "unmarkedCount": {
+          "type": "integer",
+          "description": "Số lượt học sinh chưa được điểm danh trong các buổi đã diễn ra"
+        },
+        "totalRecorded": {
+          "type": "integer",
+          "description": "Tổng số lượt đã ghi nhận (C + B + nghỉ)"
+        },
+        "dueSessions": {
+          "type": "integer",
+          "description": "Số buổi học đã đến giờ/kết thúc cần điểm danh"
+        },
+        "markedSessions": {
+          "type": "integer",
+          "description": "Số buổi học đã điểm danh hoàn tất"
+        },
+        "partialSessions": {
+          "type": "integer",
+          "description": "Số buổi học điểm danh chưa đủ"
+        },
+        "missedSessions": {
+          "type": "integer",
+          "description": "Số buổi học đã kết thúc nhưng chưa điểm danh"
+        },
+        "upcomingSessions": {
+          "type": "integer",
+          "description": "Số buổi học chưa diễn ra"
+        },
+        "syncStatus": {
+          "type": "string",
+          "description": "Trạng thái đồng bộ (synced, unlinked, error, stale)",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "syncedAt": {
+          "type": "string",
+          "description": "Thời gian đồng bộ ISO string",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "reportDate",
+        "branchCode",
+        "attendanceBranchId",
+        "present",
+        "makeup",
+        "totalAttending",
+        "absent",
+        "excusedAbsent",
+        "unreachable",
+        "supplementary",
+        "unmarkedCount",
+        "totalRecorded",
+        "syncStatus",
+        "syncedAt"
+      ]
     }
   },
   "firestore": {
@@ -172,7 +317,11 @@
     },
     "/branches/{branchId}": {
       "schema": "BranchConfig",
-      "description": "Lưu trữ danh sách các cơ sở trong hệ thống"
+      "description": "Lưu trữ danh sách các cơ sở trong hệ thống và liên kết attendanceBranchId"
+    },
+    "/attendance_daily/{recordId}": {
+      "schema": "AttendanceDaily",
+      "description": "Lưu trữ số liệu điểm danh tự động theo ngày và cơ sở (recordId = YYYY-MM-DD_branchCode) - chỉ backend được phép ghi"
     }
   }
 }
