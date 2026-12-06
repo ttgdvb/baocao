@@ -4,12 +4,7 @@
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  User,
-} from 'firebase/auth';
+import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
   query,
@@ -21,7 +16,6 @@ import {
 import {
   auth,
   db,
-  googleProvider,
   handleFirestoreError,
   OperationType,
 } from './firebase';
@@ -39,6 +33,7 @@ import {
 } from './types';
 import {
   fetchDailyAttendanceCached,
+  getSavedAdminToken,
   syncAttendanceForBranches,
 } from './services/attendanceApi';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -48,14 +43,12 @@ import { BranchDirectoryView } from './components/BranchManagementModal';
 import { ReportHistoryView } from './components/ReportHistoryView';
 import { AdminIntegrationSettings } from './components/AdminIntegrationSettings';
 import {
-  LogIn,
-  LogOut,
-  Lock,
   FileText,
   Send,
   History,
   Building2,
   Settings,
+  ShieldCheck,
 } from 'lucide-react';
 
 type ActiveTab = 'executive' | 'submit' | 'history' | 'branches' | 'integration';
@@ -63,7 +56,9 @@ type ActiveTab = 'executive' | 'submit' | 'history' | 'branches' | 'integration'
 function MainWorkspace() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [isAdminSession, setIsAdminSession] = useState<boolean>(() =>
+    Boolean(getSavedAdminToken())
+  );
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('executive');
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISO());
@@ -85,7 +80,7 @@ function MainWorkspace() {
   >({});
   const [isSyncingAll, setIsSyncingAll] = useState<boolean>(false);
 
-  const isAdmin = isAdminEmail(user?.email);
+  const isAdmin = isAdminSession || isAdminEmail(user?.email);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -95,7 +90,7 @@ function MainWorkspace() {
     return unsubscribe;
   }, []);
 
-  // Listen to custom branches (accessible without login for reading)
+  // Listen to custom branches (accessible without login)
   useEffect(() => {
     if (!authReady) return;
     const path = 'branches';
@@ -192,7 +187,6 @@ function MainWorkspace() {
     return unsubscribe;
   }, [authReady]);
 
-  // Merge new attendance records into state
   const handleMergeAttendanceRecords = useCallback(
     (newRecords: Record<string, AttendanceDailyRecord>) => {
       setAttendanceByBranch((prev) => ({
@@ -203,7 +197,7 @@ function MainWorkspace() {
     []
   );
 
-  // Sync attendance for all linked branches on selectedDate
+  // Sync attendance for all linked branches on selectedDate using the Admin's saved server config
   const syncAllLinkedBranchesForDate = useCallback(
     async (forceRefresh = false) => {
       const linkedBranches = branches.filter(
@@ -211,7 +205,6 @@ function MainWorkspace() {
       );
 
       try {
-        // First fetch any cached records immediately
         const cached = await fetchDailyAttendanceCached(selectedDate);
         if (cached.recordsByBranch) {
           setAttendanceByBranch(cached.recordsByBranch);
@@ -248,26 +241,6 @@ function MainWorkspace() {
     return () => window.clearInterval(timer);
   }, [authReady, selectedDate, syncAllLinkedBranchesForDate]);
 
-  const handleLogin = async () => {
-    setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Không thể đăng nhập bằng Google. Vui lòng thử lại.'
-      );
-    }
-  };
-
-  const handleLogout = async () => {
-    await signOut(auth);
-    if (activeTab === 'integration') {
-      setActiveTab('executive');
-    }
-  };
-
   const handleSelectBranchToReport = (branchCode: string) => {
     setPreselectedBranchCode(branchCode);
     setActiveTab('submit');
@@ -285,7 +258,6 @@ function MainWorkspace() {
   const totalAbsentToday = reportsForDate.reduce((s, r) => s + r.absentCount, 0);
   const totalActualToday = reportsForDate.reduce((s, r) => s + getActualTotalStudents(r), 0);
 
-  // Compute total software recorded count from live records or report snapshots
   const syncedRecordsList = Object.values(attendanceByBranch);
   const totalSoftwareToday =
     syncedRecordsList.length > 0
@@ -380,45 +352,19 @@ function MainWorkspace() {
           >
             Danh sách cơ sở
           </a>
-          {isAdmin && (
-            <a
-              href="#integration"
-              onClick={(e) => {
-                e.preventDefault();
-                setActiveTab('integration');
-              }}
-              className={`transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
-                activeTab === 'integration'
-                  ? 'text-blue-950 font-semibold border-b-2 border-blue-900'
-                  : 'hover:text-slate-900'
-              }`}
-            >
-              Cài đặt tích hợp
-            </a>
-          )}
         </nav>
 
-        {/* Zone 3: 1 primary action */}
+        {/* Zone 3: 1 primary action (Direct reporting without requiring login) */}
         <div className="flex items-center gap-2 shrink-0">
-          {user ? (
-            <button
-              type="button"
-              onClick={() =>
-                setActiveTab(activeTab === 'submit' ? 'executive' : 'submit')
-              }
-              className="px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {activeTab === 'submit' ? 'Xem Báo cáo' : 'Gửi báo cáo'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={handleLogin}
-              className="px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Đăng nhập
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() =>
+              setActiveTab(activeTab === 'submit' ? 'executive' : 'submit')
+            }
+            className="px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-900 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {activeTab === 'submit' ? 'Xem Báo cáo' : 'Gửi báo cáo'}
+          </button>
         </div>
       </header>
 
@@ -432,7 +378,7 @@ function MainWorkspace() {
           <div className="space-y-4 sm:space-y-6">
             {/* Workspace KPI Summary Card */}
             <div className="no-print bg-white border border-slate-200 rounded-xl p-3.5 sm:px-5 sm:py-4 space-y-3">
-              {/* Top row: Date & Account Status */}
+              {/* Top row: Date & Separated Admin Integration Access */}
               <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="text-slate-500">Ngày báo cáo:</span>
@@ -450,55 +396,35 @@ function MainWorkspace() {
                   )}
                 </div>
 
+                {/* Separated Admin Integration Link */}
                 <div className="flex items-center gap-2.5 text-xs">
-                  {user ? (
-                    <>
-                      <span
-                        className="text-slate-600 truncate max-w-[140px] sm:max-w-[200px]"
-                        title={user.email || ''}
-                      >
-                        {user.displayName || user.email}
-                      </span>
-                      {isAdmin && (
-                        <>
-                          <span aria-hidden="true" className="text-slate-300">
-                            ·
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('integration')}
-                            className="inline-flex items-center gap-1 font-medium text-blue-900 hover:underline cursor-pointer whitespace-nowrap"
-                          >
-                            <Settings className="w-3.5 h-3.5" />
-                            <span>Cài đặt tích hợp</span>
-                          </button>
-                        </>
-                      )}
-                      <span aria-hidden="true" className="text-slate-300">
-                        ·
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleLogout}
-                        className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-900 cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        <span>Thoát</span>
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <span className="text-slate-500 hidden sm:inline">Xem công khai</span>
-                      <button
-                        type="button"
-                        onClick={handleLogin}
-                        className="inline-flex items-center gap-1 font-medium text-blue-900 hover:underline cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <LogIn className="w-3.5 h-3.5" />
-                        <span>Đăng nhập Quản lý</span>
-                      </button>
-                    </>
-                  )}
+                  <span className="text-slate-500 hidden sm:inline">
+                    Người báo cáo cơ sở không cần đăng nhập
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300 hidden sm:inline">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('integration')}
+                    className={`inline-flex items-center gap-1.5 font-medium cursor-pointer whitespace-nowrap shrink-0 px-2.5 py-1 rounded-md transition-colors ${
+                      activeTab === 'integration'
+                        ? 'bg-blue-900 text-white'
+                        : isAdmin
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                    title="Khu vực tách biệt dành riêng cho Admin cấu hình API điểm danh"
+                  >
+                    {isAdmin ? (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    ) : (
+                      <Settings className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isAdmin ? 'Quản trị Tích hợp (Đang mở)' : 'Cài đặt tích hợp (Admin)'}
+                    </span>
+                  </button>
                 </div>
               </div>
 
@@ -554,12 +480,6 @@ function MainWorkspace() {
               </div>
             </div>
 
-            {authError && (
-              <div className="no-print p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
-                {authError}
-              </div>
-            )}
-
             {/* Active View Content */}
             {loadingReports && reportsForDate.length === 0 ? (
               <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-500">
@@ -576,7 +496,6 @@ function MainWorkspace() {
                 isSyncingAll={isSyncingAll}
                 onManualRefreshAttendance={() => syncAllLinkedBranchesForDate(true)}
                 onSelectBranchToReport={handleSelectBranchToReport}
-                onRequestLogin={handleLogin}
               />
             ) : activeTab === 'history' ? (
               <ReportHistoryView
@@ -587,106 +506,29 @@ function MainWorkspace() {
             ) : activeTab === 'integration' ? (
               <AdminIntegrationSettings
                 user={user}
+                isAdminSession={isAdminSession}
+                onAdminSessionChange={setIsAdminSession}
                 onConfigUpdated={() => syncAllLinkedBranchesForDate(true)}
                 onNavigateToBranches={() => setActiveTab('branches')}
               />
             ) : activeTab === 'submit' ? (
-              user ? (
-                <BranchReportForm
-                  user={user}
-                  selectedDate={selectedDate}
-                  onDateChange={setSelectedDate}
-                  branches={branches}
-                  reportsForDate={reportsForDate}
-                  attendanceByBranch={attendanceByBranch}
-                  onAttendanceUpdated={handleMergeAttendanceRecords}
-                  preselectedBranchCode={preselectedBranchCode}
-                />
-              ) : (
-                <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 max-w-2xl mx-auto text-center space-y-4">
-                  <div className="w-11 h-11 rounded-full bg-blue-50 text-blue-900 flex items-center justify-center mx-auto">
-                    <Lock className="w-5 h-5" />
-                  </div>
-                  <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                    Đăng nhập để gửi hoặc cập nhật báo cáo cơ sở
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                    Bạn có thể xem tự do <strong>Lịch sử ngày</strong> và{' '}
-                    <strong>Báo cáo Tổng hợp BGĐ</strong> mà không cần đăng nhập. Để gửi phiếu báo
-                    cáo cuối ngày của cơ sở lên hệ thống, vui lòng đăng nhập bằng tài khoản Google
-                    của Quản lý cơ sở.
-                  </p>
-                  <div className="pt-2 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={handleLogin}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer"
-                    >
-                      <LogIn className="w-4 h-4" />
-                      <span>Đăng nhập bằng Google</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('history')}
-                      className="min-h-[44px] px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                    >
-                      Xem lịch sử báo cáo (Không cần đăng nhập)
-                    </button>
-                  </div>
-                </div>
-              )
-            ) : user ? (
-              <BranchDirectoryView user={user} branches={branches} />
+              <BranchReportForm
+                user={user}
+                selectedDate={selectedDate}
+                onDateChange={setSelectedDate}
+                branches={branches}
+                reportsForDate={reportsForDate}
+                attendanceByBranch={attendanceByBranch}
+                onAttendanceUpdated={handleMergeAttendanceRecords}
+                preselectedBranchCode={preselectedBranchCode}
+              />
             ) : (
-              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
-                  <div>
-                    <h2 className="text-base font-bold text-slate-900">
-                      Danh sách cơ sở thuộc Hệ thống giáo dục Chất lượng cao Việt Bắc
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Chế độ xem công khai · Đăng nhập quyền Quản trị nếu cần thêm mới hoặc liên kết cơ sở
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleLogin}
-                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-900 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <LogIn className="w-3.5 h-3.5" />
-                    <span>Đăng nhập quản lý cơ sở</span>
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  {[...branches]
-                    .sort((a, b) => a.sortOrder - b.sortOrder)
-                    .map((branch) => (
-                      <div
-                        key={branch.branchCode}
-                        className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/60 flex flex-col justify-between"
-                      >
-                        <div>
-                          <div className="flex items-center justify-between text-xs text-slate-500 font-mono mb-1">
-                            <span>Cơ sở #{String(branch.sortOrder).padStart(2, '0')}</span>
-                            <span>{branch.branchCode}</span>
-                          </div>
-                          <div className="text-sm font-bold text-slate-900">
-                            {branch.branchName}
-                          </div>
-                        </div>
-                        <div className="text-xs text-slate-600 mt-2 pt-2 border-t border-slate-200/70 flex items-center justify-between">
-                          <span className="truncate">{branch.managerName}</span>
-                          {branch.attendanceBranchId && (
-                            <span className="font-mono text-[11px] text-blue-900 bg-blue-50 px-1.5 py-0.5 rounded shrink-0 ml-1">
-                              ID #{branch.attendanceBranchId}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                </div>
-              </div>
+              <BranchDirectoryView
+                user={user}
+                isAdminSession={isAdminSession}
+                branches={branches}
+                onOpenAdminLogin={() => setActiveTab('integration')}
+              />
             )}
           </div>
         )}
@@ -695,9 +537,7 @@ function MainWorkspace() {
       {/* Fixed Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Điều hướng di động"
-        className={`no-print md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid ${
-          isAdmin ? 'grid-cols-5' : 'grid-cols-4'
-        } items-center h-14 px-1`}
+        className="no-print md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 items-center h-14 px-1"
       >
         <button
           type="button"
@@ -770,26 +610,6 @@ function MainWorkspace() {
             Cơ sở
           </span>
         </button>
-
-        {isAdmin && (
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('integration');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            className={`flex flex-col items-center justify-center h-full transition-colors cursor-pointer ${
-              activeTab === 'integration'
-                ? 'text-blue-900 font-semibold'
-                : 'text-slate-500 hover:text-slate-900'
-            }`}
-          >
-            <Settings className="w-5 h-5" />
-            <span className="text-[11px] tracking-tight mt-0.5 whitespace-nowrap">
-              Tích hợp
-            </span>
-          </button>
-        )}
       </nav>
 
       {/* Clean Footer */}

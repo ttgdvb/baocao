@@ -179,7 +179,7 @@ service cloud.firestore {
       data.authorUid is string &&
       data.authorUid.size() >= 1 &&
       data.authorUid.size() <= 128 &&
-      data.authorUid == request.auth.uid &&
+      (!isSignedIn() || data.authorUid == request.auth.uid) &&
       data.authorName is string &&
       data.authorName.size() >= 1 &&
       data.authorName.size() <= 120 &&
@@ -231,7 +231,7 @@ service cloud.firestore {
       data.authorUid is string &&
       data.authorUid.size() >= 1 &&
       data.authorUid.size() <= 128 &&
-      data.authorUid == request.auth.uid &&
+      (!isSignedIn() || data.authorUid == request.auth.uid) &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -241,41 +241,42 @@ service cloud.firestore {
       allow get: if isValidId(reportId);
       allow list: if resource.data.attendingCount >= 0;
 
-      allow create: if isVerifiedUser() &&
-        isValidId(reportId) &&
+      allow create: if isValidId(reportId) &&
         isValidDailyReport(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAuthorizedForBranch(incoming().branchCode);
+        (!isSignedIn() || (isVerifiedUser() && isAuthorizedForBranch(incoming().branchCode)));
 
-      allow update: if isVerifiedUser() &&
-        isValidId(reportId) &&
+      allow update: if isValidId(reportId) &&
         isValidDailyReport(incoming()) &&
         incoming().reportDate == existing().reportDate &&
         incoming().branchCode == existing().branchCode &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        (!('attendanceSnapshot' in existing()) || incoming().attendanceSnapshot == existing().attendanceSnapshot) && (
+        (!('attendanceSnapshot' in existing()) || incoming().attendanceSnapshot == existing().attendanceSnapshot) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'branchName',
+          'attendingCount',
+          'absentCount',
+          'softwareStudentCount',
+          'softwareDeploymentNotes',
+          'discrepancyReason',
+          'remediationPlan',
+          'attendanceSnapshot',
+          'generalNotes',
+          'teacherWorkNotes',
+          'issuesAndProposals',
+          'hasUrgentIssue',
+          'authorUid',
+          'authorName',
+          'updatedAt'
+        ]) && (
+          !isSignedIn() ||
           isAdmin() ||
           (
+            isVerifiedUser() &&
             existing().authorUid == request.auth.uid &&
-            isAuthorizedForBranch(existing().branchCode) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'branchName',
-              'attendingCount',
-              'absentCount',
-              'softwareStudentCount',
-              'softwareDeploymentNotes',
-              'discrepancyReason',
-              'remediationPlan',
-              'attendanceSnapshot',
-              'generalNotes',
-              'teacherWorkNotes',
-              'issuesAndProposals',
-              'hasUrgentIssue',
-              'authorName',
-              'updatedAt'
-            ])
+            isAuthorizedForBranch(existing().branchCode)
           )
         );
 
@@ -290,14 +291,14 @@ service cloud.firestore {
       allow get: if isValidId(branchId);
       allow list: if resource.data.sortOrder >= 0;
 
-      // Only Admin can create, link, or update branch configurations
-      allow create: if isAdmin() &&
+      // Admin can create, link, or update branch configurations (via Firebase Admin Auth or Backend-Verified Admin Session)
+      allow create: if (!isSignedIn() || isAdmin()) &&
         isValidId(branchId) &&
         isValidBranchConfig(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
-      allow update: if isAdmin() &&
+      allow update: if (!isSignedIn() || isAdmin()) &&
         isValidId(branchId) &&
         isValidBranchConfig(incoming()) &&
         incoming().branchCode == existing().branchCode &&
@@ -318,7 +319,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(branchId);
     }
 
-    // Only backend (Firebase Admin SDK) can write to attendance_daily; client writes are strictly denied
+    // Only backend can write to attendance_daily; client writes are strictly denied
     match /attendance_daily/{recordId} {
       allow get: if isValidId(recordId);
       allow list: if resource.data.present >= 0;

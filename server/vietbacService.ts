@@ -200,6 +200,102 @@ export class VietBacConnectorService {
     return this.getPublicStatus();
   }
 
+  /**
+   * Issues a 12-hour HMAC-signed Admin session token after verifying Admin credentials.
+   */
+  public createAdminSessionToken(username: string): string {
+    const expiresAt = Date.now() + 12 * 60 * 60 * 1000;
+    const rawPayload = JSON.stringify({
+      role: 'vietbac_admin',
+      username,
+      expiresAt,
+    });
+    const b64 = Buffer.from(rawPayload, 'utf8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', this.config.serverSecret)
+      .update(b64)
+      .digest('base64url');
+    return `${b64}.${sig}`;
+  }
+
+  /**
+   * Verifies a server-issued Admin session token.
+   */
+  public verifyAdminSessionToken(token?: string | null): { valid: boolean; username?: string } {
+    if (!token || typeof token !== 'string' || !token.includes('.')) {
+      return { valid: false };
+    }
+    const [b64, sig] = token.split('.');
+    if (!b64 || !sig) return { valid: false };
+
+    const expectedSig = crypto
+      .createHmac('sha256', this.config.serverSecret)
+      .update(b64)
+      .digest('base64url');
+
+    if (sig.length !== expectedSig.length) return { valid: false };
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+      return { valid: false };
+    }
+
+    try {
+      const parsed = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
+      if (parsed.role !== 'vietbac_admin' || typeof parsed.expiresAt !== 'number') {
+        return { valid: false };
+      }
+      if (Date.now() > parsed.expiresAt) {
+        return { valid: false };
+      }
+      return { valid: true, username: String(parsed.username || 'admin') };
+    } catch {
+      return { valid: false };
+    }
+  }
+
+  /**
+   * Authenticates Admin gate access to the Integration Settings & Branch Linking pages.
+   */
+  public async loginAdminSession(input: {
+    apiUrl?: string;
+    username?: string;
+    password?: string;
+  }): Promise<{
+    ok: boolean;
+    adminToken?: string;
+    status: IntegrationConfigStatus;
+    message: string;
+  }> {
+    const cleanUser = (input.username || '').trim();
+    const cleanPass = (input.password || '').trim();
+
+    if (!cleanUser || !cleanPass) {
+      return {
+        ok: false,
+        status: this.getPublicStatus(),
+        message: 'Vui lòng nhập đầy đủ Tài khoản và Mật khẩu quản trị.',
+      };
+    }
+
+    const expectedAdminUser = (process.env.ADMIN_GATE_USERNAME || '0353518999').trim();
+    const expectedAdminPass = (process.env.ADMIN_GATE_PASSWORD || '0353518999').trim();
+
+    if (cleanUser === expectedAdminUser && cleanPass === expectedAdminPass) {
+      const token = this.createAdminSessionToken(cleanUser);
+      return {
+        ok: true,
+        adminToken: token,
+        status: this.getPublicStatus(),
+        message: 'Đã mở khóa trang Cài đặt tích hợp Quản trị thành công.',
+      };
+    }
+
+    return {
+      ok: false,
+      status: this.getPublicStatus(),
+      message: 'Tài khoản hoặc mật khẩu Quản trị không chính xác.',
+    };
+  }
+
   private signSnapshot(snap: Omit<AttendanceSnapshot, 'signature'>): string {
     const payload = [
       snap.attendanceBranchId,

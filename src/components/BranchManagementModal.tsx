@@ -24,15 +24,20 @@ import {
 } from 'lucide-react';
 
 interface BranchManagementModalProps {
-  user: User;
+  user: User | null;
+  isAdminSession: boolean;
   branches: BranchConfig[];
+  onOpenAdminLogin?: () => void;
 }
 
 export const BranchDirectoryView: React.FC<BranchManagementModalProps> = ({
   user,
+  isAdminSession,
   branches,
+  onOpenAdminLogin,
 }) => {
-  const isAdmin = isAdminEmail(user.email);
+  const isAdmin = isAdminSession || isAdminEmail(user?.email);
+  const effectiveAuthorUid = user?.uid || 'vietbac-admin';
 
   const [newBranchName, setNewBranchName] = useState('');
   const [newManagerName, setNewManagerName] = useState('');
@@ -176,7 +181,7 @@ export const BranchDirectoryView: React.FC<BranchManagementModalProps> = ({
           attendanceBranchName: remoteName,
           sortOrder: b.sortOrder,
           isActive: b.isActive,
-          authorUid: user.uid,
+          authorUid: effectiveAuthorUid,
           createdAt: b.createdAt ? b.createdAt : serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -233,7 +238,7 @@ export const BranchDirectoryView: React.FC<BranchManagementModalProps> = ({
           : {}),
         sortOrder: nextOrder,
         isActive: true,
-        authorUid: user.uid,
+        authorUid: effectiveAuthorUid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -277,7 +282,7 @@ export const BranchDirectoryView: React.FC<BranchManagementModalProps> = ({
           ...(b.attendanceBranchName ? { attendanceBranchName: b.attendanceBranchName } : {}),
           sortOrder: b.sortOrder,
           isActive: true,
-          authorUid: user.uid,
+          authorUid: effectiveAuthorUid,
           createdAt: existingDoc?.createdAt ? existingDoc.createdAt : serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -306,7 +311,7 @@ export const BranchDirectoryView: React.FC<BranchManagementModalProps> = ({
             </p>
           </div>
 
-          {isAdmin && (
+          {isAdmin ? (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -338,6 +343,16 @@ export const BranchDirectoryView: React.FC<BranchManagementModalProps> = ({
                 <span>Đồng bộ 08 cơ sở mặc định</span>
               </button>
             </div>
+          ) : (
+            onOpenAdminLogin && (
+              <button
+                type="button"
+                onClick={onOpenAdminLogin}
+                className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-blue-950 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <span>Đăng nhập Quản trị để cấu hình liên kết →</span>
+              </button>
+            )
           )}
         </div>
 

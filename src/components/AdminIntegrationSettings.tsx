@@ -7,6 +7,9 @@ import {
 } from '../types';
 import {
   fetchAdminIntegrationConfig,
+  getSavedAdminToken,
+  loginAdminIntegration,
+  logoutAdminIntegration,
   saveAdminIntegrationConfig,
   testAdminIntegrationConnection,
 } from '../services/attendanceApi';
@@ -19,37 +22,49 @@ import {
   Clock,
   Save,
   Lock,
+  LogOut,
+  KeyRound,
 } from 'lucide-react';
 
 interface AdminIntegrationSettingsProps {
   user: User | null;
+  isAdminSession: boolean;
+  onAdminSessionChange: (isAdmin: boolean) => void;
   onConfigUpdated?: (status: IntegrationConfigStatus) => void;
   onNavigateToBranches?: () => void;
 }
 
 export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> = ({
   user,
+  isAdminSession,
+  onAdminSessionChange,
   onConfigUpdated,
   onNavigateToBranches,
 }) => {
-  const isAdmin = isAdminEmail(user?.email);
+  const isAuthorizedAdmin = isAdminSession || isAdminEmail(user?.email) || Boolean(getSavedAdminToken());
 
+  // Gate login credentials to unlock the Admin Integration Settings area
+  const [gateUsername, setGateUsername] = useState('');
+  const [gatePassword, setGatePassword] = useState('');
+
+  // API connection configuration fields
   const [apiUrl, setApiUrl] = useState('https://app.giaoducvietbac.edu.vn');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [syncIntervalSec, setSyncIntervalSec] = useState<string>('60');
 
   const [status, setStatus] = useState<IntegrationConfigStatus | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
 
   useEffect(() => {
-    if (!isAdmin) {
+    if (!isAuthorizedAdmin) {
       setLoading(false);
       return;
     }
@@ -64,32 +79,142 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
         setSyncIntervalSec(String(s.syncIntervalSec || 60));
         setLoading(false);
       })
-      .catch((err) => {
+      .catch(() => {
         if (!mounted) return;
-        setFeedback({
-          type: 'error',
-          text: err instanceof Error ? err.message : 'Không thể tải cấu hình tích hợp.',
-        });
+        onAdminSessionChange(false);
         setLoading(false);
       });
     return () => {
       mounted = false;
     };
-  }, [isAdmin]);
+  }, [isAuthorizedAdmin]);
 
-  if (!isAdmin) {
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setLoggingIn(true);
+    try {
+      const res = await loginAdminIntegration({
+        username: gateUsername.trim(),
+        password: gatePassword.trim(),
+      });
+      if (res.ok) {
+        setStatus(res.status);
+        setApiUrl(res.status.apiUrl || 'https://app.giaoducvietbac.edu.vn');
+        setUsername(res.status.username || '');
+        setSyncIntervalSec(String(res.status.syncIntervalSec || 60));
+        setGatePassword('');
+        onAdminSessionChange(true);
+        setFeedback({
+          type: 'success',
+          text: res.message,
+        });
+      } else {
+        setFeedback({
+          type: 'error',
+          text: res.message || 'Tài khoản hoặc mật khẩu quản trị không chính xác.',
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi kết nối máy chủ khi đăng nhập Quản trị.',
+      });
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleAdminLogout = () => {
+    logoutAdminIntegration();
+    onAdminSessionChange(false);
+    setFeedback({
+      type: 'success',
+      text: 'Đã khóa trang cấu hình Quản trị. Cấu hình kết nối API đã lưu vẫn tiếp tục hoạt động tự động cho các cơ sở báo cáo.',
+    });
+  };
+
+  // Separated Admin Gate Login Screen
+  if (!isAuthorizedAdmin) {
     return (
-      <div className="bg-white border border-slate-200 rounded-xl p-8 text-center max-w-xl mx-auto space-y-3">
-        <div className="w-11 h-11 rounded-full bg-red-50 text-red-700 flex items-center justify-center mx-auto">
-          <Lock className="w-5 h-5" />
+      <div className="max-w-md mx-auto bg-white border border-slate-200 rounded-xl p-5 sm:p-7 space-y-5">
+        <div className="flex items-start gap-3 pb-4 border-b border-slate-200">
+          <div className="w-10 h-10 rounded-lg bg-blue-50 text-blue-900 flex items-center justify-center shrink-0">
+            <Lock className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="text-xs font-semibold text-blue-900 uppercase tracking-wider">
+              Khu vực tách biệt · Dành riêng cho Admin
+            </div>
+            <h2 className="text-base sm:text-lg font-bold text-slate-900 mt-0.5">
+              Xác thực quyền Cài đặt Tích hợp
+            </h2>
+            <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+              Vui lòng nhập tài khoản và mật khẩu quản trị để mở khóa trang cấu hình API và liên kết cơ sở.{' '}
+              <strong>Người báo cáo tại các cơ sở không cần vào mục này.</strong>
+            </p>
+          </div>
         </div>
-        <h2 className="text-base font-bold text-slate-900">
-          Khu vực dành riêng cho Quản trị viên hệ thống (Admin)
-        </h2>
-        <p className="text-xs text-slate-600 leading-relaxed">
-          Chỉ tài khoản Quản trị viên mới có quyền truy cập trang Cài đặt tích hợp máy chủ điểm danh.
-          Người báo cáo tại các cơ sở không cần cấu hình hoặc đăng nhập thêm tài khoản khác.
-        </p>
+
+        <form onSubmit={handleAdminLogin} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Tài khoản Quản trị <span className="text-red-600">*</span>
+            </label>
+            <input
+              type="text"
+              value={gateUsername}
+              onChange={(e) => setGateUsername(e.target.value)}
+              required
+              autoComplete="username"
+              placeholder="Nhập tài khoản quản trị..."
+              className="min-h-[44px] w-full text-sm font-mono border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1.5">
+              Mật khẩu Quản trị <span className="text-red-600">*</span>
+            </label>
+            <input
+              type="password"
+              value={gatePassword}
+              onChange={(e) => setGatePassword(e.target.value)}
+              required
+              autoComplete="current-password"
+              placeholder="Nhập mật khẩu quản trị..."
+              className="min-h-[44px] w-full text-sm font-mono border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+            />
+          </div>
+
+          {feedback && (
+            <div
+              className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                feedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-red-50 border-red-200 text-red-900'
+              }`}
+            >
+              {feedback.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={loggingIn}
+            className="min-h-[46px] w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white bg-blue-900 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors cursor-pointer"
+          >
+            <KeyRound className="w-4 h-4" />
+            <span>
+              {loggingIn ? 'Đang kiểm tra...' : 'Mở khóa Cài đặt Tích hợp'}
+            </span>
+          </button>
+        </form>
       </div>
     );
   }
@@ -195,7 +320,18 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
               Cài đặt tích hợp Hệ thống Điểm danh Việt Bắc
             </h2>
           </div>
-          {renderStatusBadge()}
+          <div className="flex items-center gap-2">
+            {renderStatusBadge()}
+            <button
+              type="button"
+              onClick={handleAdminLogout}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+              title="Khóa màn hình cấu hình Quản trị (Cấu hình đã lưu vẫn tiếp tục chạy tự động)"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Khóa cấu hình</span>
+            </button>
+          </div>
         </div>
 
         {loading ? (
@@ -280,7 +416,7 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex items-start gap-2.5">
               <ShieldCheck className="w-4 h-4 text-blue-900 shrink-0 mt-0.5" />
               <div>
-                <strong className="text-slate-900">Bảo mật thông tin xác thực:</strong> Tài khoản, mật khẩu và cookie phiên đăng nhập được lưu trữ độc quyền phía máy chủ (Server-side), tuyệt đối không trả về trình duyệt và không lưu trên Firebase. Quản lý các cơ sở chỉ cần đăng nhập cổng báo cáo như bình thường.
+                <strong className="text-slate-900">Cơ chế tách biệt an toàn:</strong> Sau khi bạn lưu cấu hình tại đây, hệ thống máy chủ tự động duy trì kết nối để lấy số liệu điểm danh cho tất cả các cơ sở. Người báo cáo tại cơ sở chỉ việc mở mục <strong>Gửi báo cáo</strong> để nộp phiếu mà không cần đăng nhập và không thể làm sai lệch cấu hình API này.
               </div>
             </div>
 
@@ -394,7 +530,7 @@ export const AdminIntegrationSettings: React.FC<AdminIntegrationSettingsProps> =
               onClick={onNavigateToBranches}
               className="min-h-[42px] w-full px-4 py-2 text-xs font-semibold text-blue-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
             >
-              Chuyển tới Quản lý & Liên kết cơ sở →
+              Chuyển tới Liên kết ID cơ sở (attendanceBranchId) →
             </button>
           </div>
         )}

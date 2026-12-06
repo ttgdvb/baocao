@@ -6,17 +6,43 @@ import {
   RemoteBranchItem,
 } from '../types';
 
+const ADMIN_TOKEN_KEY = 'vb_admin_session_token';
+
+export function getSavedAdminToken(): string | null {
+  try {
+    return sessionStorage.getItem(ADMIN_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSavedAdminToken(token: string | null): void {
+  try {
+    if (token) {
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+    } else {
+      sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
+  const adminToken = getSavedAdminToken();
+  if (adminToken) {
+    headers['X-Admin-Token'] = adminToken;
+  }
   const currentUser = auth.currentUser;
   if (currentUser) {
     try {
       const token = await currentUser.getIdToken();
       headers.Authorization = `Bearer ${token}`;
     } catch {
-      // Proceed without token if unavailable
+      // Proceed without Firebase token if unavailable
     }
   }
   return headers;
@@ -37,6 +63,32 @@ export interface SyncAttendanceResponse {
     lastErrorReason: string | null;
     syncIntervalSec: number;
   };
+}
+
+export async function loginAdminIntegration(input: {
+  apiUrl?: string;
+  username: string;
+  password: string;
+}): Promise<{
+  ok: boolean;
+  adminToken?: string;
+  status: IntegrationConfigStatus;
+  message: string;
+}> {
+  const res = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const data = await res.json();
+  if (data?.ok && data?.adminToken) {
+    setSavedAdminToken(data.adminToken);
+  }
+  return data;
+}
+
+export function logoutAdminIntegration(): void {
+  setSavedAdminToken(null);
 }
 
 export async function fetchDailyAttendanceCached(
@@ -93,6 +145,9 @@ export async function fetchAdminIntegrationConfig(): Promise<IntegrationConfigSt
   });
   const data = await res.json();
   if (!res.ok) {
+    if (res.status === 401 || res.status === 403) {
+      setSavedAdminToken(null);
+    }
     throw new Error(data?.error || 'Không thể tải cấu hình tích hợp.');
   }
   return data.status;

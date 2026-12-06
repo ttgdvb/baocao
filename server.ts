@@ -98,6 +98,28 @@ async function requireAuth(req: Request, res: Response, next: NextFunction): Pro
 }
 
 async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
+  // 1. Check server-issued HMAC Admin Session Token (works on any deployed domain without Firebase OAuth domain restrictions)
+  const headerAdminToken =
+    (req.headers['x-admin-token'] as string | undefined) ||
+    (req.headers.authorization?.startsWith('AdminToken ')
+      ? req.headers.authorization.slice(11).trim()
+      : undefined);
+
+  if (headerAdminToken) {
+    const verified = vietBacService.verifyAdminSessionToken(headerAdminToken);
+    if (verified.valid) {
+      req.authUser = {
+        uid: `admin:${verified.username || 'vietbac'}`,
+        email: 'hungdttn1991@gmail.com',
+        emailVerified: true,
+        displayName: verified.username || 'Quản trị viên',
+      };
+      next();
+      return;
+    }
+  }
+
+  // 2. Fallback to Firebase Google ID Token if signed in via Google
   await requireAuth(req, res, async () => {
     if (!req.authUser || !isAdminEmail(req.authUser.email)) {
       res.status(403).json({
@@ -134,7 +156,17 @@ export async function createAppServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // 1. Admin Integration Config Endpoints
+  // 1. Admin Integration Auth & Config Endpoints
+  app.post('/api/admin/login', async (req: Request, res: Response) => {
+    const { apiUrl, username, password } = req.body || {};
+    const result = await vietBacService.loginAdminSession({
+      apiUrl,
+      username,
+      password,
+    });
+    res.status(result.ok ? 200 : 401).json(result);
+  });
+
   app.get('/api/admin/integration-config', requireAdmin, (_req: Request, res: Response) => {
     res.json({
       status: vietBacService.getPublicStatus(),

@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 
 interface BranchReportFormProps {
-  user: User;
+  user: User | null;
   selectedDate: string;
   onDateChange: (date: string) => void;
   branches: BranchConfig[];
@@ -78,7 +78,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     'Không có khó khăn hoặc đề xuất mới cần xử lý.'
   );
   const [hasUrgentIssue, setHasUrgentIssue] = useState<boolean>(false);
-  const [authorName, setAuthorName] = useState<string>(user.displayName || 'Quản lý cơ sở');
+  const [authorName, setAuthorName] = useState<string>(user?.displayName || 'Quản lý cơ sở');
 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -162,7 +162,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       setTeacherWorkNotes(existingReport.teacherWorkNotes);
       setIssuesAndProposals(existingReport.issuesAndProposals);
       setHasUrgentIssue(existingReport.hasUrgentIssue);
-      setAuthorName(existingReport.authorName || user.displayName || 'Quản lý cơ sở');
+      setAuthorName(existingReport.authorName || user?.displayName || 'Quản lý cơ sở');
     } else {
       setAttendingCount('');
       setAbsentCount('0');
@@ -174,7 +174,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       setIssuesAndProposals('Không có khó khăn hoặc đề xuất mới cần xử lý.');
       setHasUrgentIssue(false);
       setAuthorName(
-        user.displayName || selectedBranchObj?.managerName || 'Quản lý cơ sở'
+        user?.displayName || selectedBranchObj?.managerName || 'Quản lý cơ sở'
       );
     }
     setFeedbackMsg(null);
@@ -340,8 +340,10 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         issuesAndProposals.trim() || 'Không có khó khăn hoặc đề xuất mới cần xử lý.'
       ).slice(0, 1000);
       const cleanAuthorName = (
-        authorName.trim() || user.displayName || 'Quản lý cơ sở'
+        authorName.trim() || user?.displayName || 'Quản lý cơ sở'
       ).slice(0, 120);
+      const effectiveAuthorUid =
+        user?.uid || existingReport?.authorUid || `reporter-${branchCode}`;
 
       // Section 9: Preserve original historical attendanceSnapshot if already saved on existingReport,
       // or attach the newly captured snapshot at submission time.
@@ -352,7 +354,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         : undefined;
 
       const docId = `${selectedDate}_${branchCode}`;
-      const docPath = `daily_reports/${docId}`;
 
       const payload: Record<string, any> = {
         reportDate: selectedDate,
@@ -379,7 +380,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         teacherWorkNotes: cleanTeacherNotes,
         issuesAndProposals: cleanIssues,
         hasUrgentIssue,
-        authorUid: user.uid,
+        authorUid: effectiveAuthorUid,
         authorName: cleanAuthorName,
         createdAt: existingReport?.createdAt ? existingReport.createdAt : serverTimestamp(),
         updatedAt: serverTimestamp(),

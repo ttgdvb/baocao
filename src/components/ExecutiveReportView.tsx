@@ -395,10 +395,6 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const sectionAssessmentText = buildGeneralAssessmentText();
 
   const handleSeedSampleForSelectedDate = async () => {
-    if (!user) {
-      if (onRequestLogin) onRequestLogin();
-      return;
-    }
     setIsSeeding(true);
     try {
       for (const sample of SAMPLE_REPORTS_DATA) {
@@ -415,8 +411,8 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           teacherWorkNotes: sample.teacherWorkNotes,
           issuesAndProposals: sample.issuesAndProposals,
           hasUrgentIssue: sample.hasUrgentIssue,
-          authorUid: user.uid,
-          authorName: user.displayName || `Quản lý ${sample.branchName}`,
+          authorUid: user?.uid || `reporter-${sample.branchCode}`,
+          authorName: user?.displayName || `Quản lý ${sample.branchName}`,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
