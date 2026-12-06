@@ -608,14 +608,14 @@ export function mergeDefaultBranchesPreservingLinks(
 }
 
 export const DEFAULT_VIET_BAC_BRANCHES: Omit<BranchConfig, 'id' | 'authorUid' | 'createdAt' | 'updatedAt'>[] = [
-  { branchCode: 'lam-thao', branchName: 'Lâm Thao', managerName: 'Ban Quản lý Cơ sở Lâm Thao', sortOrder: 1, isActive: true },
-  { branchCode: 'ha-thuong', branchName: 'Hà Thượng', managerName: 'Ban Quản lý Cơ sở Hà Thượng', sortOrder: 2, isActive: true },
-  { branchCode: 'quang-vinh', branchName: 'Quang Vinh', managerName: 'Ban Quản lý Cơ sở Quang Vinh', sortOrder: 3, isActive: true },
-  { branchCode: 'hung-son', branchName: 'Hùng Sơn', managerName: 'Ban Quản lý Cơ sở Hùng Sơn', sortOrder: 4, isActive: true },
-  { branchCode: 'chan-mong', branchName: 'Chân Mộng', managerName: 'Ban Quản lý Cơ sở Chân Mộng', sortOrder: 5, isActive: true },
-  { branchCode: 'nong-trang', branchName: 'Nông Trang', managerName: 'Ban Quản lý Cơ sở Nông Trang', sortOrder: 6, isActive: true },
-  { branchCode: 'tam-nong', branchName: 'Tam Nông', managerName: 'Ban Quản lý Cơ sở Tam Nông', sortOrder: 7, isActive: true },
-  { branchCode: 'thanh-mieu', branchName: 'Thanh Miếu', managerName: 'Ban Quản lý Cơ sở Thanh Miếu', sortOrder: 8, isActive: true },
+  { branchCode: 'lam-thao', branchName: 'Lâm Thao', managerName: 'Ban Quản lý Cơ sở Lâm Thao', attendanceBranchId: '6', attendanceBranchName: 'Lâm Thao', sortOrder: 1, isActive: true },
+  { branchCode: 'ha-thuong', branchName: 'Hà Thượng', managerName: 'Ban Quản lý Cơ sở Hà Thượng', attendanceBranchId: '2', attendanceBranchName: 'Hà Thượng', sortOrder: 2, isActive: true },
+  { branchCode: 'quang-vinh', branchName: 'Quang Vinh', managerName: 'Ban Quản lý Cơ sở Quang Vinh', attendanceBranchId: '10', attendanceBranchName: 'Quang Vinh', sortOrder: 3, isActive: true },
+  { branchCode: 'hung-son', branchName: 'Hùng Sơn', managerName: 'Ban Quản lý Cơ sở Hùng Sơn', attendanceBranchId: '1', attendanceBranchName: 'Hùng Sơn', sortOrder: 4, isActive: true },
+  { branchCode: 'chan-mong', branchName: 'Chân Mộng', managerName: 'Ban Quản lý Cơ sở Chân Mộng', attendanceBranchId: '9', attendanceBranchName: 'Chân Mộng', sortOrder: 5, isActive: true },
+  { branchCode: 'nong-trang', branchName: 'Nông Trang', managerName: 'Ban Quản lý Cơ sở Nông Trang', attendanceBranchId: '4', attendanceBranchName: 'Nông Trang', sortOrder: 6, isActive: true },
+  { branchCode: 'tam-nong', branchName: 'Tam Nông', managerName: 'Ban Quản lý Cơ sở Tam Nông', attendanceBranchId: '7', attendanceBranchName: 'Tam Nông', sortOrder: 7, isActive: true },
+  { branchCode: 'thanh-mieu', branchName: 'Thanh Miếu', managerName: 'Ban Quản lý Cơ sở Thanh Miếu', attendanceBranchId: '5', attendanceBranchName: 'Thanh Miếu', sortOrder: 8, isActive: true },
 ];
 
 export interface SampleReportSeed {

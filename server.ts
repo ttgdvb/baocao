@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import firebaseConfig from './firebase-applet-config.json';
 import { vietBacService, SyncRequestBranch } from './server/vietbacService';
 import { isAdminEmail, AttendanceDailyRecord } from './src/types';
@@ -152,7 +151,7 @@ async function checkBranchPermissionFromFirestore(
   }
 }
 
-export async function createAppServer() {
+export function createApiApp() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
@@ -307,8 +306,15 @@ export async function createAppServer() {
     });
   });
 
+  return app;
+}
+
+export async function createAppServer() {
+  const app = createApiApp();
+
   // 3. Vite Dev Middleware / Production Static Hosting
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

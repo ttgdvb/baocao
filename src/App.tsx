@@ -114,7 +114,13 @@ function MainWorkspace() {
             mergedMap.set(def.branchCode, { ...def, id: def.branchCode });
           });
           loaded.forEach((item) => {
-            mergedMap.set(item.branchCode, item);
+            const def = mergedMap.get(item.branchCode);
+            mergedMap.set(item.branchCode, {
+              ...def,
+              ...item,
+              attendanceBranchId: item.attendanceBranchId || def?.attendanceBranchId,
+              attendanceBranchName: item.attendanceBranchName || def?.attendanceBranchName,
+            });
           });
           setBranches(
             Array.from(mergedMap.values()).sort((a, b) => a.sortOrder - b.sortOrder)

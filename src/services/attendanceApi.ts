@@ -65,6 +65,20 @@ export interface SyncAttendanceResponse {
   };
 }
 
+async function parseApiJson<T>(res: Response, fallbackError: string): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    if (text.includes('The page could not be found') || res.status === 404) {
+      throw new Error(
+        'Máy chủ đang triển khai chưa kích hoạt cổng /api (vui lòng cập nhật bản triển khai mới có thư mục api/ và vercel.json).'
+      );
+    }
+    throw new Error(`${fallbackError} (HTTP ${res.status})`);
+  }
+}
+
 export async function loginAdminIntegration(input: {
   apiUrl?: string;
   username: string;
@@ -80,7 +94,12 @@ export async function loginAdminIntegration(input: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
   });
-  const data = await res.json();
+  const data = await parseApiJson<{
+    ok: boolean;
+    adminToken?: string;
+    status: IntegrationConfigStatus;
+    message: string;
+  }>(res, 'Không thể đăng nhập cổng Quản trị');
   if (data?.ok && data?.adminToken) {
     setSavedAdminToken(data.adminToken);
   }
@@ -102,7 +121,10 @@ export async function fetchDailyAttendanceCached(
   if (!res.ok) {
     throw new Error(`Không thể tải dữ liệu điểm danh (HTTP ${res.status})`);
   }
-  return res.json();
+  return parseApiJson<Omit<SyncAttendanceResponse, 'results'>>(
+    res,
+    'Không thể tải dữ liệu điểm danh'
+  );
 }
 
 export async function syncAttendanceForBranches(params: {
@@ -130,7 +152,10 @@ export async function syncAttendanceForBranches(params: {
       requireBranchAuth: Boolean(params.requireBranchAuth),
     }),
   });
-  const data = await res.json();
+  const data = await parseApiJson<SyncAttendanceResponse & { error?: string }>(
+    res,
+    'Lỗi đồng bộ điểm danh'
+  );
   if (!res.ok) {
     throw new Error(data?.error || `Lỗi đồng bộ điểm danh (HTTP ${res.status})`);
   }
@@ -143,7 +168,10 @@ export async function fetchAdminIntegrationConfig(): Promise<IntegrationConfigSt
     method: 'GET',
     headers,
   });
-  const data = await res.json();
+  const data = await parseApiJson<{ status: IntegrationConfigStatus; error?: string }>(
+    res,
+    'Không thể tải cấu hình tích hợp'
+  );
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
       setSavedAdminToken(null);
@@ -165,7 +193,12 @@ export async function saveAdminIntegrationConfig(input: {
     headers,
     body: JSON.stringify(input),
   });
-  const data = await res.json();
+  const data = await parseApiJson<{
+    ok: boolean;
+    status: IntegrationConfigStatus;
+    message: string;
+    error?: string;
+  }>(res, 'Không thể lưu cấu hình kết nối');
   if (!res.ok) {
     throw new Error(data?.error || 'Không thể lưu cấu hình kết nối.');
   }
@@ -189,8 +222,12 @@ export async function testAdminIntegrationConnection(input?: {
     headers,
     body: JSON.stringify(input || {}),
   });
-  const data = await res.json();
-  return data;
+  return parseApiJson<{
+    ok: boolean;
+    status: IntegrationConfigStatus;
+    branchesCount?: number;
+    message: string;
+  }>(res, 'Không thể kiểm tra kết nối');
 }
 
 export async function fetchAdminRemoteBranches(
@@ -206,5 +243,10 @@ export async function fetchAdminRemoteBranches(
     method: 'GET',
     headers,
   });
-  return res.json();
+  return parseApiJson<{
+    ok: boolean;
+    items: RemoteBranchItem[];
+    error?: string;
+    status?: IntegrationConfigStatus;
+  }>(res, 'Không thể tải danh sách cơ sở từ API');
 }
