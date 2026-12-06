@@ -20,6 +20,7 @@ interface StoredIntegrationConfig {
   password: string;
   syncIntervalSec: number;
   serverSecret: string;
+  savedCookies?: Record<string, string>;
   connectionStatus: 'connected' | 'disconnected' | 'error' | 'not_configured';
   connectedUser: {
     id?: string | number;
@@ -61,17 +62,24 @@ export class VietBacConnectorService {
   private attendanceCache: Map<string, AttendanceDailyRecord> = new Map();
   private remoteBranchesCache: { items: RemoteBranchItem[]; fetchedAt: number } | null = null;
 
+  // Cooldown & credential circuit-breaker to prevent triggering HTTP 429 on /api/auth/login
+  private loginRateLimitedUntil: number = 0;
+  private credentialsRejected: boolean = false;
+  private persistToDisk: boolean = true;
+
   // Optional custom fetch injection for unit/integration tests
   private customFetch: typeof fetch;
 
   constructor(options?: { customFetch?: typeof fetch; skipDiskLoad?: boolean }) {
     this.customFetch = options?.customFetch || globalThis.fetch.bind(globalThis);
+    this.persistToDisk = !options?.skipDiskLoad;
     this.config = {
       apiUrl: (process.env.VIETBAC_API_URL || 'https://app.giaoducvietbac.edu.vn').replace(/\/+$/, ''),
       username: process.env.VIETBAC_API_USERNAME || '',
       password: process.env.VIETBAC_API_PASSWORD || '',
       syncIntervalSec: Math.max(15, parseInt(process.env.VIETBAC_SYNC_INTERVAL_SEC || '60', 10) || 60),
       serverSecret: crypto.randomBytes(32).toString('hex'),
+      savedCookies: {},
       connectionStatus: 'not_configured',
       connectedUser: null,
       lastSuccessSyncAt: null,
@@ -79,7 +87,7 @@ export class VietBacConnectorService {
       lastErrorReason: null,
     };
 
-    if (!options?.skipDiskLoad) {
+    if (this.persistToDisk) {
       this.loadFromDisk();
     }
     if (this.config.username && this.config.password && this.config.connectionStatus === 'not_configured') {
@@ -99,12 +107,20 @@ export class VietBacConnectorService {
           password: raw.password ?? this.config.password,
           syncIntervalSec: Math.max(15, Number(raw.syncIntervalSec) || 60),
           serverSecret: raw.serverSecret || this.config.serverSecret,
+          savedCookies: raw.savedCookies && typeof raw.savedCookies === 'object' ? raw.savedCookies : {},
           connectionStatus: raw.connectionStatus || this.config.connectionStatus,
           connectedUser: raw.connectedUser || null,
           lastSuccessSyncAt: raw.lastSuccessSyncAt || null,
           lastErrorAt: raw.lastErrorAt || null,
           lastErrorReason: raw.lastErrorReason || null,
         };
+        if (this.config.savedCookies) {
+          for (const [k, v] of Object.entries(this.config.savedCookies)) {
+            if (k && typeof v === 'string' && v) {
+              this.cookieJar.set(k, v);
+            }
+          }
+        }
       }
       if (fs.existsSync(ATTENDANCE_FILE)) {
         const rawRecords = JSON.parse(fs.readFileSync(ATTENDANCE_FILE, 'utf8'));
@@ -122,8 +138,14 @@ export class VietBacConnectorService {
   }
 
   private saveConfigToDisk(): void {
+    if (!this.persistToDisk) return;
     try {
       ensureDataDir();
+      const cookiesObj: Record<string, string> = {};
+      for (const [k, v] of this.cookieJar.entries()) {
+        cookiesObj[k] = v;
+      }
+      this.config.savedCookies = cookiesObj;
       fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.config, null, 2), {
         encoding: 'utf8',
         mode: 0o600,
@@ -134,6 +156,7 @@ export class VietBacConnectorService {
   }
 
   private saveAttendanceToDisk(): void {
+    if (!this.persistToDisk) return;
     try {
       ensureDataDir();
       const obj: Record<string, AttendanceDailyRecord> = {};
@@ -172,22 +195,35 @@ export class VietBacConnectorService {
     password?: string;
     syncIntervalSec?: number;
   }): IntegrationConfigStatus {
+    let credentialsChanged = false;
+
     if (typeof input.apiUrl === 'string' && input.apiUrl.trim()) {
-      this.config.apiUrl = input.apiUrl.trim().replace(/\/+$/, '');
+      const nextUrl = input.apiUrl.trim().replace(/\/+$/, '');
+      if (nextUrl !== this.config.apiUrl) {
+        credentialsChanged = true;
+      }
+      this.config.apiUrl = nextUrl;
     }
     if (typeof input.username === 'string') {
       const nextUser = input.username.trim();
       if (nextUser !== this.config.username) {
-        this.cookieJar.clear();
+        credentialsChanged = true;
       }
       this.config.username = nextUser;
     }
     if (typeof input.password === 'string' && input.password.length > 0) {
+      if (input.password !== this.config.password) {
+        credentialsChanged = true;
+      }
       this.config.password = input.password;
-      this.cookieJar.clear();
     }
     if (typeof input.syncIntervalSec === 'number' && !isNaN(input.syncIntervalSec)) {
       this.config.syncIntervalSec = Math.max(15, Math.min(3600, Math.round(input.syncIntervalSec)));
+    }
+
+    if (credentialsChanged) {
+      this.cookieJar.clear();
+      this.credentialsRejected = false;
     }
 
     if (!this.config.username || !this.config.password) {
@@ -339,6 +375,7 @@ export class VietBacConnectorService {
       }
     }
 
+    let updated = false;
     for (const cookieStr of setCookies) {
       const firstPart = cookieStr.split(';')[0]?.trim();
       if (!firstPart) continue;
@@ -348,10 +385,16 @@ export class VietBacConnectorService {
         const val = firstPart.slice(eqIdx + 1).trim();
         if (val === '' || cookieStr.toLowerCase().includes('max-age=0')) {
           this.cookieJar.delete(name);
+          updated = true;
         } else {
           this.cookieJar.set(name, val);
+          updated = true;
         }
       }
+    }
+
+    if (updated) {
+      this.saveConfigToDisk();
     }
   }
 
@@ -381,9 +424,9 @@ export class VietBacConnectorService {
 
   /**
    * Performs login to `POST /api/auth/login` and stores session cookies.
-   * Deduplicates concurrent login calls via `loginInFlight`.
+   * Always deduplicates concurrent login calls via `loginInFlight` and respects rate-limit cooldowns.
    */
-  public async login(forceNew = false): Promise<void> {
+  public async login(isManualAction = false): Promise<void> {
     if (!this.config.username || !this.config.password) {
       this.config.connectionStatus = 'not_configured';
       this.config.lastErrorAt = new Date().toISOString();
@@ -392,7 +435,24 @@ export class VietBacConnectorService {
       throw new Error(this.config.lastErrorReason);
     }
 
-    if (this.loginInFlight && !forceNew) {
+    // If background sync tries to login after credentials were rejected, don't hammer the API
+    if (!isManualAction && this.credentialsRejected) {
+      throw new Error(
+        this.config.lastErrorReason ||
+          'Tài khoản hoặc mật khẩu kết nối API không chính xác. Vui lòng kiểm tra lại trong Cài đặt tích hợp.'
+      );
+    }
+
+    // Respect HTTP 429 rate-limit window so we don't reset the lockout timer on the remote server
+    if (Date.now() < this.loginRateLimitedUntil) {
+      const waitSec = Math.ceil((this.loginRateLimitedUntil - Date.now()) / 1000);
+      const waitMsg = `Máy chủ điểm danh đang tạm giới hạn đăng nhập. Vui lòng đợi ${waitSec} giây rồi nhấn "Kiểm tra kết nối" lại (tránh nhấn liên tục).`;
+      this.recordFailure(waitMsg);
+      throw new Error(waitMsg);
+    }
+
+    // Strictly deduplicate all concurrent login attempts
+    if (this.loginInFlight) {
       return this.loginInFlight;
     }
 
@@ -426,13 +486,30 @@ export class VietBacConnectorService {
       }
 
       if (!res.ok) {
-        const apiMsg =
+        const rawApiMsg =
           payload?.error?.message ||
           payload?.message ||
           `Đăng nhập thất bại (HTTP ${res.status})`;
-        this.recordFailure(apiMsg);
-        throw new Error(apiMsg);
+
+        if (res.status === 429 || rawApiMsg.includes('quá nhiều lần')) {
+          const retryHeader = res.headers.get('retry-after');
+          const waitSec = retryHeader ? Math.max(30, parseInt(retryHeader, 10) || 60) : 60;
+          this.loginRateLimitedUntil = Date.now() + waitSec * 1000;
+          const rateMsg = `${rawApiMsg}. Hệ thống tự động tạm dừng gọi đăng nhập trong ${waitSec} giây để mở khóa; vui lòng đợi ${waitSec} giây rồi thử lại.`;
+          this.recordFailure(rateMsg);
+          throw new Error(rateMsg);
+        }
+
+        if (res.status === 401 || res.status === 400 || res.status === 403) {
+          this.credentialsRejected = true;
+        }
+
+        this.recordFailure(rawApiMsg);
+        throw new Error(rawApiMsg);
       }
+
+      this.credentialsRejected = false;
+      this.loginRateLimitedUntil = 0;
 
       const userObj = payload?.data || payload?.user || payload;
       this.config.connectionStatus = 'connected';
@@ -479,11 +556,12 @@ export class VietBacConnectorService {
       method?: string;
       branchId?: string;
       body?: any;
+      isManualAction?: boolean;
     },
     allowRetry401 = true
   ): Promise<T> {
     if (this.cookieJar.size === 0) {
-      await this.login();
+      await this.login(Boolean(options?.isManualAction));
     }
 
     const url = `${this.config.apiUrl}${endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`}`;
@@ -514,7 +592,8 @@ export class VietBacConnectorService {
 
     if (res.status === 401 && allowRetry401) {
       this.cookieJar.clear();
-      await this.login(true);
+      this.saveConfigToDisk();
+      await this.login(Boolean(options?.isManualAction));
       return this.requestApi<T>(endpointPath, options, false);
     }
 
@@ -538,7 +617,8 @@ export class VietBacConnectorService {
   }
 
   /**
-   * Tests connection by performing a fresh login, verifying `/api/auth/me`, and loading `/api/branches`.
+   * Tests connection. Reuses existing valid session cookies first (`GET /api/auth/me`)
+   * to avoid unnecessary `POST /api/auth/login` calls and prevent rate-limit lockouts.
    */
   public async testConnection(override?: {
     apiUrl?: string;
@@ -554,10 +634,13 @@ export class VietBacConnectorService {
     if (override) {
       this.updateConfig(override);
     }
+    this.credentialsRejected = false;
+
     try {
-      this.cookieJar.clear();
-      await this.login(true);
-      const me = await this.requestApi<any>('/api/auth/me');
+      if (this.cookieJar.size === 0) {
+        await this.login(true);
+      }
+      const me = await this.requestApi<any>('/api/auth/me', { isManualAction: true });
       if (me && (me.username || me.id)) {
         this.config.connectedUser = {
           id: me.id,
@@ -599,7 +682,7 @@ export class VietBacConnectorService {
       return this.remoteBranchesCache.items;
     }
 
-    const data = await this.requestApi<any>('/api/branches');
+    const data = await this.requestApi<any>('/api/branches', { isManualAction: forceRefresh });
     const rawList: any[] = Array.isArray(data?.items)
       ? data.items
       : Array.isArray(data)
@@ -646,10 +729,6 @@ export class VietBacConnectorService {
 
   /**
    * Syncs attendance for a single branch on a given reportDate.
-   * - Uses `attendanceBranchId` strictly in header `X-Branch-Id`.
-   * - Deduplicates concurrent in-flight requests for the same (reportDate, branchCode, attendanceBranchId).
-   * - Uses TTL cache based on `syncIntervalSec` unless `forceRefresh === true`.
-   * - On failure, retains last known good cached record marked as `isStale: true` and never overwrites with 0.
    */
   public async syncBranchAttendance(params: {
     branchCode: string;
@@ -780,7 +859,6 @@ export class VietBacConnectorService {
           err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu điểm danh.';
         this.recordFailure(errMsg);
 
-        // Preserve previous cached record if available; NEVER replace with 0
         if (existingCached && existingCached.attendanceBranchId === trimmedBranchId) {
           const staleRecord: AttendanceDailyRecord = {
             ...existingCached,
