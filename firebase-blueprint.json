@@ -1,0 +1,178 @@
+{
+  "entities": {
+    "DailyReport": {
+      "title": "DailyReport",
+      "description": "Phiếu báo cáo hoạt động cuối ngày của từng cơ sở gửi lên Ban Giám Đốc.",
+      "type": "object",
+      "properties": {
+        "reportDate": {
+          "type": "string",
+          "description": "Ngày báo cáo theo định dạng YYYY-MM-DD",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "branchCode": {
+          "type": "string",
+          "description": "Mã cơ sở thuộc hệ thống Việt Bắc",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "branchName": {
+          "type": "string",
+          "description": "Tên hiển thị của cơ sở",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "attendingCount": {
+          "type": "integer",
+          "description": "Số lượng học sinh đi học thực tế trong ngày (0 - 50000)"
+        },
+        "absentCount": {
+          "type": "integer",
+          "description": "Số lượng học sinh xin nghỉ trong ngày (0 - 50000)"
+        },
+        "softwareStudentCount": {
+          "type": "integer",
+          "description": "Số lượng học sinh đã cập nhật / ghi nhận trên phần mềm (0 - 50000)"
+        },
+        "softwareDeploymentNotes": {
+          "type": "string",
+          "description": "Báo cáo tình hình công việc triển khai phần mềm tại cơ sở",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "generalNotes": {
+          "type": "string",
+          "description": "Tình hình chung / ghi chú hoạt động tại cơ sở",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "teacherWorkNotes": {
+          "type": "string",
+          "description": "Tình hình giáo viên và công việc chuyên môn trong ngày",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "issuesAndProposals": {
+          "type": "string",
+          "description": "Khó khăn hoặc đề xuất cần Ban lãnh đạo xử lý / chỉ đạo",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "hasUrgentIssue": {
+          "type": "boolean",
+          "description": "Cờ đánh dấu có vấn đề hoặc đề xuất cần BGD chỉ đạo gấp hay không"
+        },
+        "authorUid": {
+          "type": "string",
+          "description": "UID người gửi báo cáo",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "authorName": {
+          "type": "string",
+          "description": "Họ tên quản lý cơ sở gửi báo cáo",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm tạo phiếu báo cáo"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm cập nhật phiếu báo cáo"
+        }
+      },
+      "required": [
+        "reportDate",
+        "branchCode",
+        "branchName",
+        "attendingCount",
+        "absentCount",
+        "generalNotes",
+        "teacherWorkNotes",
+        "issuesAndProposals",
+        "hasUrgentIssue",
+        "authorUid",
+        "authorName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BranchConfig": {
+      "title": "BranchConfig",
+      "description": "Danh mục cấu hình cơ sở thuộc Hệ thống Giáo dục Chất lượng cao Việt Bắc.",
+      "type": "object",
+      "properties": {
+        "branchCode": {
+          "type": "string",
+          "description": "Mã định danh cơ sở",
+          "minLength": 2,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "branchName": {
+          "type": "string",
+          "description": "Tên cơ sở",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "managerName": {
+          "type": "string",
+          "description": "Tên quản lý phụ trách cơ sở",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "sortOrder": {
+          "type": "integer",
+          "description": "Thứ tự hiển thị trong bảng tổng hợp"
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Trạng thái hoạt động của cơ sở"
+        },
+        "authorUid": {
+          "type": "string",
+          "description": "UID người tạo/cập nhật",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm tạo"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Thời điểm cập nhật"
+        }
+      },
+      "required": [
+        "branchCode",
+        "branchName",
+        "managerName",
+        "sortOrder",
+        "isActive",
+        "authorUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/daily_reports/{reportId}": {
+      "schema": "DailyReport",
+      "description": "Lưu trữ các phiếu báo cáo hoạt động hàng ngày của từng cơ sở (reportId = YYYY-MM-DD_branchCode)"
+    },
+    "/branches/{branchId}": {
+      "schema": "BranchConfig",
+      "description": "Lưu trữ danh sách các cơ sở trong hệ thống"
+    }
+  }
+}

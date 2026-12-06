@@ -1,0 +1,234 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Primitive Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'hungdttn1991@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidDailyReport(data) {
+      return data.keys().hasAll([
+        'reportDate',
+        'branchCode',
+        'branchName',
+        'attendingCount',
+        'absentCount',
+        'generalNotes',
+        'teacherWorkNotes',
+        'issuesAndProposals',
+        'hasUrgentIssue',
+        'authorUid',
+        'authorName',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'reportDate',
+        'branchCode',
+        'branchName',
+        'attendingCount',
+        'absentCount',
+        'softwareStudentCount',
+        'softwareDeploymentNotes',
+        'generalNotes',
+        'teacherWorkNotes',
+        'issuesAndProposals',
+        'hasUrgentIssue',
+        'authorUid',
+        'authorName',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.reportDate is string &&
+      data.reportDate.size() == 10 &&
+      data.reportDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.branchCode is string &&
+      data.branchCode.size() >= 2 &&
+      data.branchCode.size() <= 40 &&
+      data.branchCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.branchName is string &&
+      data.branchName.size() >= 1 &&
+      data.branchName.size() <= 100 &&
+      data.attendingCount is int &&
+      data.attendingCount >= 0 &&
+      data.attendingCount <= 50000 &&
+      data.absentCount is int &&
+      data.absentCount >= 0 &&
+      data.absentCount <= 50000 &&
+      (!('softwareStudentCount' in data) || (data.softwareStudentCount is int && data.softwareStudentCount >= 0 && data.softwareStudentCount <= 50000)) &&
+      (!('softwareDeploymentNotes' in data) || (data.softwareDeploymentNotes is string && data.softwareDeploymentNotes.size() >= 1 && data.softwareDeploymentNotes.size() <= 1000)) &&
+      data.generalNotes is string &&
+      data.generalNotes.size() >= 1 &&
+      data.generalNotes.size() <= 1000 &&
+      data.teacherWorkNotes is string &&
+      data.teacherWorkNotes.size() >= 1 &&
+      data.teacherWorkNotes.size() <= 1000 &&
+      data.issuesAndProposals is string &&
+      data.issuesAndProposals.size() >= 1 &&
+      data.issuesAndProposals.size() <= 1000 &&
+      data.hasUrgentIssue is bool &&
+      data.authorUid is string &&
+      data.authorUid.size() >= 1 &&
+      data.authorUid.size() <= 128 &&
+      data.authorUid == request.auth.uid &&
+      data.authorName is string &&
+      data.authorName.size() >= 1 &&
+      data.authorName.size() <= 120 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidBranchConfig(data) {
+      return data.keys().hasAll([
+        'branchCode',
+        'branchName',
+        'managerName',
+        'sortOrder',
+        'isActive',
+        'authorUid',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'branchCode',
+        'branchName',
+        'managerName',
+        'sortOrder',
+        'isActive',
+        'authorUid',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.branchCode is string &&
+      data.branchCode.size() >= 2 &&
+      data.branchCode.size() <= 40 &&
+      data.branchCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.branchName is string &&
+      data.branchName.size() >= 1 &&
+      data.branchName.size() <= 100 &&
+      data.managerName is string &&
+      data.managerName.size() >= 1 &&
+      data.managerName.size() <= 120 &&
+      data.sortOrder is int &&
+      data.sortOrder >= 0 &&
+      data.sortOrder <= 1000 &&
+      data.isActive is bool &&
+      data.authorUid is string &&
+      data.authorUid.size() >= 1 &&
+      data.authorUid.size() <= 128 &&
+      data.authorUid == request.auth.uid &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /daily_reports/{reportId} {
+      allow get: if isValidId(reportId);
+      allow list: if resource.data.attendingCount >= 0;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(reportId) &&
+        isValidDailyReport(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(reportId) &&
+        isValidDailyReport(incoming()) &&
+        incoming().reportDate == existing().reportDate &&
+        incoming().branchCode == existing().branchCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().authorUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'branchName',
+              'attendingCount',
+              'absentCount',
+              'softwareStudentCount',
+              'softwareDeploymentNotes',
+              'generalNotes',
+              'teacherWorkNotes',
+              'issuesAndProposals',
+              'hasUrgentIssue',
+              'authorName',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(reportId) && (
+          isAdmin() ||
+          existing().authorUid == request.auth.uid
+        );
+    }
+
+    match /branches/{branchId} {
+      allow get: if isValidId(branchId);
+      allow list: if resource.data.sortOrder >= 0;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(branchId) &&
+        isValidBranchConfig(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(branchId) &&
+        isValidBranchConfig(incoming()) &&
+        incoming().branchCode == existing().branchCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().authorUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'branchName',
+              'managerName',
+              'sortOrder',
+              'isActive',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(branchId);
+    }
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+  }
+}

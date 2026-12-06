@@ -1,0 +1,6 @@
+{
+  "name": "Hệ thống Báo cáo Cơ sở Việt Bắc",
+  "description": "Hệ thống gửi và tổng hợp báo cáo hoạt động cuối ngày từ các cơ sở lên Ban Giám Đốc - Hệ thống Giáo dục Chất lượng cao Việt Bắc.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
