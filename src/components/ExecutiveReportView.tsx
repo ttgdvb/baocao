@@ -241,13 +241,34 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           r.legacySoftwareTotal !== getActualTotalStudents(r.report)))
   );
 
-  const buildSoftwareSectionText = (): string => {
+  interface SoftwareBranchDetail {
+    branchCode: string;
+    branchName: string;
+    items: Array<{ label: string; value: string }>;
+  }
+
+  const buildSoftwareSectionData = (): {
+    introParagraphs: string[];
+    discrepancyIntro: string | null;
+    discrepancyDetails: SoftwareBranchDetail[];
+    incompleteIntro: string | null;
+    incompleteDetails: SoftwareBranchDetail[];
+    copyLines: string[];
+  } => {
     if (orderedSubmittedReports.length === 0 && !hasAnyRichSoftwareMetrics) {
-      return `Chưa có số liệu đối soát triển khai phần mềm trong ngày ${formattedDate}.`;
+      const msg = `Chưa có số liệu đối soát triển khai phần mềm trong ngày ${formattedDate}.`;
+      return {
+        introParagraphs: [msg],
+        discrepancyIntro: null,
+        discrepancyDetails: [],
+        incompleteIntro: null,
+        incompleteDetails: [],
+        copyLines: [msg],
+      };
     }
 
     if (discrepancyRows.length === 0 && countIncomplete === 0) {
-      return `Trong ngày ${formattedDate}, tổng số học sinh thực tế tại ${paddedReportCount} cơ sở đã gửi báo cáo là ${formatNumberVN(
+      const p1 = `Trong ngày ${formattedDate}, tổng số học sinh thực tế tại ${paddedReportCount} cơ sở đã gửi báo cáo là ${formatNumberVN(
         totalActualStudents
       )} học sinh, số lượng ghi nhận trên phần mềm là ${formatNumberVN(
         totalSoftwareStudents
@@ -259,40 +280,20 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
               sumSwUnmarked
             )})`
           : ''
-      }. Các cơ sở đã thực hiện cập nhật đầy đủ sĩ số và điểm danh trên phần mềm theo đúng quy định.`;
+      }.`;
+      const p2 =
+        'Các cơ sở đã thực hiện cập nhật đầy đủ sĩ số và điểm danh trên phần mềm theo đúng quy định.';
+      return {
+        introParagraphs: [p1, p2],
+        discrepancyIntro: null,
+        discrepancyDetails: [],
+        incompleteIntro: null,
+        incompleteDetails: [],
+        copyLines: [p1, p2],
+      };
     }
 
-    const detailDiffs = discrepancyRows
-      .map((row) => {
-        const r = row.report!;
-        if (row.effectiveSoftware) {
-          const attDiff = formatSignedDiffVN(row.evaluation.attendingDiff);
-          const absDiff = formatSignedDiffVN(row.evaluation.absentDiff);
-          const reason = r.discrepancyReason || r.softwareDeploymentNotes || 'Đang rà soát';
-          return `${r.branchName} (Đi học TT ${formatNumberVN(r.attendingCount)} vs PM ${formatNumberVN(
-            row.effectiveSoftware.totalAttending
-          )} [${attDiff}], Nghỉ TT ${formatNumberVN(r.absentCount)} vs PM ${formatNumberVN(
-            row.effectiveSoftware.absent
-          )} [${absDiff}] — Nguyên nhân: ${reason}${
-            r.remediationPlan ? `, xử lý: ${r.remediationPlan}` : ''
-          })`;
-        }
-        const actual = getActualTotalStudents(r);
-        const sw = getSoftwareStudentCount(r);
-        const diff = sw - actual;
-        return `${r.branchName} (thực tế ${formatNumberVN(actual)} HS, trên phần mềm ${formatNumberVN(
-          sw
-        )} HS — lệch ${formatSignedDiffVN(diff)}${
-          r.discrepancyReason
-            ? `, nguyên nhân: ${r.discrepancyReason}`
-            : r.softwareDeploymentNotes
-            ? `, ghi nhận: ${r.softwareDeploymentNotes}`
-            : ''
-        })`;
-      })
-      .join('; ');
-
-    return `Theo số liệu đối soát ngày ${formattedDate}, tổng số học sinh thực tế (đi học + xin nghỉ) là ${formatNumberVN(
+    const summaryLine = `Theo số liệu đối soát ngày ${formattedDate}, tổng số học sinh thực tế (đi học + xin nghỉ) là ${formatNumberVN(
       totalActualStudents
     )} học sinh, tổng số lượt ghi nhận trên phần mềm là ${formatNumberVN(
       totalSoftwareStudents
@@ -304,16 +305,143 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             sumSwUnmarked
           )})`
         : ''
-    }. ${
+    }.`;
+
+    const discrepancyIntro =
       discrepancyRows.length > 0
-        ? `Ghi nhận ${discrepancyRows.length} cơ sở có chênh lệch số liệu cần rà soát: ${detailDiffs}.`
-        : 'Các cơ sở đã nộp báo cáo có số liệu khớp với phần mềm.'
-    }`;
+        ? `Ghi nhận ${discrepancyRows.length} cơ sở có chênh lệch số liệu cần rà soát:`
+        : 'Các cơ sở đã nộp báo cáo đều có số liệu khớp với phần mềm.';
+
+    const discrepancyDetails: SoftwareBranchDetail[] = discrepancyRows.map((row) => {
+      const r = row.report!;
+      const items: Array<{ label: string; value: string }> = [];
+
+      if (row.effectiveSoftware) {
+        const attDiff = formatSignedDiffVN(row.evaluation.attendingDiff);
+        const absDiff = formatSignedDiffVN(row.evaluation.absentDiff);
+        const reason = r.discrepancyReason || r.softwareDeploymentNotes || 'Đang rà soát';
+
+        items.push({
+          label: 'Đi học',
+          value: `Thực tế ${formatNumberVN(r.attendingCount)} — Phần mềm ${formatNumberVN(
+            row.effectiveSoftware.totalAttending
+          )} (lệch ${attDiff})`,
+        });
+        items.push({
+          label: 'Xin nghỉ',
+          value: `Thực tế ${formatNumberVN(r.absentCount)} — Phần mềm ${formatNumberVN(
+            row.effectiveSoftware.absent
+          )} (lệch ${absDiff})`,
+        });
+        if (row.effectiveSoftware.unmarkedCount > 0) {
+          items.push({
+            label: 'Chưa điểm danh',
+            value: `${formatNumberVN(row.effectiveSoftware.unmarkedCount)} lượt`,
+          });
+        }
+        items.push({
+          label: 'Nguyên nhân',
+          value: reason,
+        });
+        if (r.remediationPlan) {
+          items.push({
+            label: 'Hướng xử lý',
+            value: r.remediationPlan,
+          });
+        }
+      } else {
+        const actual = getActualTotalStudents(r);
+        const sw = getSoftwareStudentCount(r);
+        const diff = sw - actual;
+        items.push({
+          label: 'Tổng sĩ số',
+          value: `Thực tế ${formatNumberVN(actual)} HS — Phần mềm ${formatNumberVN(
+            sw
+          )} HS (lệch ${formatSignedDiffVN(diff)})`,
+        });
+        if (r.discrepancyReason || r.softwareDeploymentNotes) {
+          items.push({
+            label: r.discrepancyReason ? 'Nguyên nhân' : 'Ghi nhận',
+            value: r.discrepancyReason || r.softwareDeploymentNotes || '',
+          });
+        }
+        if (r.remediationPlan) {
+          items.push({
+            label: 'Hướng xử lý',
+            value: r.remediationPlan,
+          });
+        }
+      }
+
+      return {
+        branchCode: r.branchCode,
+        branchName: r.branchName,
+        items,
+      };
+    });
+
+    const incompleteRows = allRows.filter(
+      (r) =>
+        r.effectiveSoftware &&
+        r.effectiveSoftware.unmarkedCount > 0 &&
+        !discrepancyRows.some((d) => d.branch.branchCode === r.branch.branchCode)
+    );
+
+    const incompleteIntro =
+      incompleteRows.length > 0
+        ? `Lưu ý các cơ sở còn lượt chưa điểm danh trên phần mềm (${incompleteRows.length} cơ sở):`
+        : null;
+
+    const incompleteDetails: SoftwareBranchDetail[] = incompleteRows.map((row) => ({
+      branchCode: row.branch.branchCode,
+      branchName: row.branch.branchName,
+      items: [
+        {
+          label: 'Chưa điểm danh',
+          value: `Còn ${formatNumberVN(row.effectiveSoftware!.unmarkedCount)} lượt chưa điểm danh trên phần mềm.`,
+        },
+      ],
+    }));
+
+    const copyLines: string[] = [summaryLine, discrepancyIntro];
+    discrepancyDetails.forEach((detail) => {
+      copyLines.push(`• Cơ sở ${detail.branchName}:`);
+      detail.items.forEach((item) => {
+        copyLines.push(`  - ${item.label}: ${item.value}`);
+      });
+    });
+    if (incompleteIntro && incompleteDetails.length > 0) {
+      copyLines.push(incompleteIntro);
+      incompleteDetails.forEach((detail) => {
+        copyLines.push(`• Cơ sở ${detail.branchName}:`);
+        detail.items.forEach((item) => {
+          copyLines.push(`  - ${item.label}: ${item.value}`);
+        });
+      });
+    }
+
+    return {
+      introParagraphs: [summaryLine],
+      discrepancyIntro,
+      discrepancyDetails,
+      incompleteIntro,
+      incompleteDetails,
+      copyLines,
+    };
   };
 
-  const buildIssuesSectionText = (): string => {
+  const buildIssuesSectionData = (): {
+    introParagraph: string;
+    branchDetails: Array<SoftwareBranchDetail & { isUrgent?: boolean }>;
+    copyLines: string[];
+  } => {
     if (orderedSubmittedReports.length === 0) {
-      return `Chưa có phiếu báo cáo nào được ghi nhận trong ngày ${formattedDate}.`;
+      const msg = `Chưa có phiếu báo cáo nào được ghi nhận trong ngày ${formattedDate}.`;
+      return {
+        introParagraph: msg,
+        branchDetails: [],
+        copyLines: [msg],
+      };
     }
 
     const urgentReports = orderedSubmittedReports.filter(
@@ -329,37 +457,102 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     );
 
     if (urgentReports.length === 0) {
-      let base = `Theo các phiếu báo cáo ngày ${formattedDate}, các cơ sở không ghi nhận khó khăn hoặc đề xuất cần Ban lãnh đạo xử lý.`;
-      if (specialNoteReports.length > 0) {
-        const names = specialNoteReports.map((r) => r.branchName).join(', ');
-        base += ` ${names} ghi nhận tình hình trong ngày “tạm thời hôm nay không có” khó khăn và “tạm thời chưa có” đề xuất.`;
-      }
-      return base;
+      const intro = `Theo các phiếu báo cáo ngày ${formattedDate}, các cơ sở không ghi nhận khó khăn hoặc đề xuất cần Ban lãnh đạo xử lý.`;
+      const branchDetails: Array<SoftwareBranchDetail & { isUrgent?: boolean }> =
+        specialNoteReports.map((r) => ({
+          branchCode: r.branchCode,
+          branchName: r.branchName,
+          items: [
+            {
+              label: 'Ghi nhận trong ngày',
+              value: r.issuesAndProposals,
+            },
+          ],
+        }));
+
+      const copyLines: string[] = [intro];
+      branchDetails.forEach((detail) => {
+        copyLines.push(`• Cơ sở ${detail.branchName}:`);
+        detail.items.forEach((item) => {
+          copyLines.push(`  - ${item.label}: ${item.value}`);
+        });
+      });
+
+      return {
+        introParagraph: intro,
+        branchDetails,
+        copyLines,
+      };
     }
 
-    const detailParts = urgentReports.map(
-      (r) => `Cơ sở ${r.branchName} báo cáo: ${r.issuesAndProposals}`
+    const intro = `Theo các phiếu báo cáo ngày ${formattedDate}, ghi nhận ${urgentReports.length} cơ sở có vấn đề / đề xuất cần Ban lãnh đạo xem xét chỉ đạo:`;
+    const branchDetails: Array<SoftwareBranchDetail & { isUrgent?: boolean }> = urgentReports.map(
+      (r) => {
+        const items: Array<{ label: string; value: string }> = [
+          {
+            label: 'Nội dung báo cáo / Đề xuất',
+            value: r.issuesAndProposals,
+          },
+        ];
+        if (r.hasUrgentIssue) {
+          items.unshift({
+            label: 'Mức độ',
+            value: 'Cần Ban lãnh đạo xem xét, xử lý ưu tiên',
+          });
+        }
+        if (r.remediationPlan) {
+          items.push({
+            label: 'Phương án đề xuất',
+            value: r.remediationPlan,
+          });
+        }
+        return {
+          branchCode: r.branchCode,
+          branchName: r.branchName,
+          isUrgent: r.hasUrgentIssue,
+          items,
+        };
+      }
     );
-    return `Theo các phiếu báo cáo ngày ${formattedDate}, ghi nhận ${urgentReports.length} cơ sở có vấn đề/đề xuất cần Ban lãnh đạo xem xét chỉ đạo: ${detailParts.join(' ')}`;
+
+    const copyLines: string[] = [intro];
+    branchDetails.forEach((detail) => {
+      copyLines.push(`• Cơ sở ${detail.branchName}:`);
+      detail.items.forEach((item) => {
+        copyLines.push(`  - ${item.label}: ${item.value}`);
+      });
+    });
+
+    return {
+      introParagraph: intro,
+      branchDetails,
+      copyLines,
+    };
   };
 
-  const buildGeneralAssessmentText = (): string => {
+  const buildGeneralAssessmentParagraphs = (): string[] => {
     if (orderedSubmittedReports.length === 0) {
-      return `Trong ngày ${formattedDate}, hiện chưa có cơ sở nào gửi phiếu báo cáo lên hệ thống.`;
+      return [
+        `Trong ngày ${formattedDate}, hiện chưa có cơ sở nào gửi phiếu báo cáo lên hệ thống.`,
+      ];
     }
 
     const highestPart = highestAttendingReport
-      ? ` ${highestAttendingReport.branchName} có số học sinh đi học cao nhất với ${formatNumberVN(
+      ? ` Cơ sở ${highestAttendingReport.branchName} có số học sinh đi học cao nhất với ${formatNumberVN(
           highestAttendingReport.attendingCount
         )} học sinh.`
       : '';
 
-    const softwareSummaryPart =
+    const overviewParagraph = `Trong ngày ${formattedDate}, có ${paddedReportCount} cơ sở gửi báo cáo, ghi nhận ${formatNumberVN(
+      totalAttending
+    )} học sinh đi học và ${formatNumberVN(totalAbsent)} học sinh xin nghỉ.${highestPart}`;
+
+    const softwareSummaryParagraph =
       discrepancyRows.length === 0
-        ? ` Công tác triển khai phần mềm tại các cơ sở đạt đồng bộ giữa số lượng học sinh thực tế (${formatNumberVN(
+        ? `Công tác triển khai phần mềm tại các cơ sở đạt đồng bộ giữa số lượng học sinh thực tế (${formatNumberVN(
             totalActualStudents
           )} HS) và dữ liệu trên phần mềm.`
-        : ` Về công tác đối soát điểm danh phần mềm, còn ${discrepancyRows.length} cơ sở đang rà soát điều chỉnh độ lệch số liệu.`;
+        : `Về công tác đối soát điểm danh phần mềm, hiện còn ${discrepancyRows.length} cơ sở đang rà soát điều chỉnh độ lệch số liệu.`;
 
     const abnormalTeacherReports = orderedSubmittedReports.filter(
       (r) =>
@@ -371,28 +564,48 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
 
     const urgentReports = orderedSubmittedReports.filter((r) => r.hasUrgentIssue);
 
-    let closingPart =
-      ' Các cơ sở đều không ghi nhận phát sinh về tình hình giáo viên hoặc công việc trong ngày; không có khó khăn và đề xuất mới cần xử lý theo nội dung phiếu báo cáo.';
+    const paragraphs: string[] = [overviewParagraph, softwareSummaryParagraph];
 
-    if (abnormalTeacherReports.length > 0 || urgentReports.length > 0) {
-      const notesList = abnormalTeacherReports
-        .map((r) => `${r.branchName} (${r.teacherWorkNotes})`)
-        .join('; ');
-      closingPart = ` Về tình hình giáo viên và công việc trong ngày: ${
-        notesList || 'các cơ sở duy trì ổn định'
-      }. Có ${urgentReports.length} đề xuất/khó khăn cần Ban Giám Đốc cho ý kiến chỉ đạo.`;
+    if (abnormalTeacherReports.length === 0 && urgentReports.length === 0) {
+      paragraphs.push(
+        'Các cơ sở đều không ghi nhận phát sinh về tình hình giáo viên hoặc công việc trong ngày; không có khó khăn và đề xuất mới cần xử lý theo nội dung phiếu báo cáo.'
+      );
+      return paragraphs;
     }
 
-    return `Trong ngày ${formattedDate}, có ${paddedReportCount} cơ sở gửi báo cáo, ghi nhận ${formatNumberVN(
-      totalAttending
-    )} học sinh đi học và ${formatNumberVN(
-      totalAbsent
-    )} học sinh xin nghỉ.${highestPart}${softwareSummaryPart}${closingPart}`;
+    paragraphs.push('Tình hình giáo viên, công việc và đề xuất theo từng cơ sở cần lưu ý:');
+
+    const highlightedBranches = orderedSubmittedReports.filter(
+      (r) =>
+        abnormalTeacherReports.some((a) => a.branchCode === r.branchCode) ||
+        urgentReports.some((u) => u.branchCode === r.branchCode)
+    );
+
+    highlightedBranches.forEach((r) => {
+      const hasTeacherNote = abnormalTeacherReports.some((a) => a.branchCode === r.branchCode);
+      const isUrgent = urgentReports.some((u) => u.branchCode === r.branchCode);
+      const parts: string[] = [];
+      if (hasTeacherNote) {
+        parts.push(`Giáo viên & công việc: ${r.teacherWorkNotes}`);
+      }
+      if (isUrgent) {
+        parts.push(`Vấn đề / Đề xuất: ${r.issuesAndProposals}`);
+      }
+      paragraphs.push(`• Cơ sở ${r.branchName}: ${parts.join(' | ')}`);
+    });
+
+    if (urgentReports.length > 0) {
+      paragraphs.push(
+        `Tổng cộng có ${urgentReports.length} cơ sở có đề xuất/khó khăn cần Ban Giám Đốc cho ý kiến chỉ đạo.`
+      );
+    }
+
+    return paragraphs;
   };
 
-  const sectionSoftwareText = buildSoftwareSectionText();
-  const sectionIssuesText = buildIssuesSectionText();
-  const sectionAssessmentText = buildGeneralAssessmentText();
+  const softwareSectionData = buildSoftwareSectionData();
+  const issuesSectionData = buildIssuesSectionData();
+  const sectionAssessmentParagraphs = buildGeneralAssessmentParagraphs();
 
   const handleSeedSampleForSelectedDate = async () => {
     setIsSeeding(true);
@@ -465,13 +678,13 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       }),
       '',
       'III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH',
-      sectionSoftwareText,
+      ...softwareSectionData.copyLines,
       '',
       'IV. VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO',
-      sectionIssuesText,
+      ...issuesSectionData.copyLines,
       '',
       'V. NHẬN ĐỊNH CHUNG',
-      sectionAssessmentText,
+      ...sectionAssessmentParagraphs,
     ];
 
     try {
@@ -1391,9 +1604,72 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-1.5">
             III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH
           </h2>
-          <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed">
-            {sectionSoftwareText}
-          </p>
+          {softwareSectionData.introParagraphs.map((paragraph, idx) => (
+            <p
+              key={`intro-${idx}`}
+              className="font-document text-sm sm:text-base text-slate-900 leading-relaxed mb-2 last:mb-0"
+            >
+              {paragraph}
+            </p>
+          ))}
+
+          {softwareSectionData.discrepancyIntro && (
+            <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed mt-2 mb-2.5">
+              {softwareSectionData.discrepancyIntro}
+            </p>
+          )}
+
+          {softwareSectionData.discrepancyDetails.length > 0 && (
+            <div className="space-y-3 mb-3">
+              {softwareSectionData.discrepancyDetails.map((detail) => (
+                <div
+                  key={detail.branchCode}
+                  className="pl-3 sm:pl-4 border-l-2 border-slate-300 font-document text-sm sm:text-base text-slate-900"
+                >
+                  <div className="font-bold text-slate-950">Cơ sở {detail.branchName}</div>
+                  <ul className="mt-1 space-y-1 pl-3 sm:pl-4 leading-relaxed">
+                    {detail.items.map((item, idx) => (
+                      <li key={idx} className="flex flex-col sm:flex-row sm:gap-1.5">
+                        <span className="font-semibold text-slate-800 shrink-0">
+                          • {item.label}:
+                        </span>
+                        <span className="text-slate-900">{item.value}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {softwareSectionData.incompleteIntro && (
+            <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed mt-3 mb-2">
+              {softwareSectionData.incompleteIntro}
+            </p>
+          )}
+
+          {softwareSectionData.incompleteDetails.length > 0 && (
+            <div className="space-y-2.5">
+              {softwareSectionData.incompleteDetails.map((detail) => (
+                <div
+                  key={`inc-${detail.branchCode}`}
+                  className="pl-3 sm:pl-4 border-l-2 border-slate-300 font-document text-sm sm:text-base text-slate-900"
+                >
+                  <div className="font-bold text-slate-950">Cơ sở {detail.branchName}</div>
+                  <ul className="mt-1 space-y-1 pl-3 sm:pl-4 leading-relaxed">
+                    {detail.items.map((item, idx) => (
+                      <li key={idx} className="flex flex-col sm:flex-row sm:gap-1.5">
+                        <span className="font-semibold text-slate-800 shrink-0">
+                          • {item.label}:
+                        </span>
+                        <span className="text-slate-900">{item.value}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* SECTION IV: VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO */}
@@ -1401,9 +1677,34 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-1.5">
             IV. VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO
           </h2>
-          <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed">
-            {sectionIssuesText}
+          <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed mb-2.5 last:mb-0">
+            {issuesSectionData.introParagraph}
           </p>
+
+          {issuesSectionData.branchDetails.length > 0 && (
+            <div className="space-y-3">
+              {issuesSectionData.branchDetails.map((detail) => (
+                <div
+                  key={`issue-${detail.branchCode}`}
+                  className={`pl-3 sm:pl-4 border-l-2 font-document text-sm sm:text-base text-slate-900 ${
+                    detail.isUrgent ? 'border-amber-600' : 'border-slate-300'
+                  }`}
+                >
+                  <div className="font-bold text-slate-950">Cơ sở {detail.branchName}</div>
+                  <ul className="mt-1 space-y-1 pl-3 sm:pl-4 leading-relaxed">
+                    {detail.items.map((item, idx) => (
+                      <li key={idx} className="flex flex-col sm:flex-row sm:gap-1.5">
+                        <span className="font-semibold text-slate-800 shrink-0">
+                          • {item.label}:
+                        </span>
+                        <span className="text-slate-900">{item.value}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* SECTION V: NHẬN ĐỊNH CHUNG */}
@@ -1411,9 +1712,18 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-1.5">
             V. NHẬN ĐỊNH CHUNG
           </h2>
-          <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed">
-            {sectionAssessmentText}
-          </p>
+          {sectionAssessmentParagraphs.map((paragraph, idx) => (
+            <p
+              key={idx}
+              className={`font-document text-sm sm:text-base text-slate-900 leading-relaxed mb-2 last:mb-0 ${
+                paragraph.startsWith('• ')
+                  ? 'pl-3 sm:pl-4 border-l-2 border-slate-300'
+                  : ''
+              }`}
+            >
+              {paragraph}
+            </p>
+          ))}
         </div>
       </div>
     </div>
