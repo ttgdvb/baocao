@@ -15,6 +15,8 @@ export type SyncStatus =
   | 'not_configured'
   | 'not_updated';
 
+export const CURRENT_CALCULATION_VERSION = 2;
+
 export interface AttendanceSnapshot {
   attendanceBranchId: string;
   present: number;
@@ -34,6 +36,7 @@ export interface AttendanceSnapshot {
   syncStatus: string;
   syncedAt: string;
   signature?: string;
+  calculationVersion?: number;
 }
 
 export interface AttendanceDailyRecord extends AttendanceSnapshot {
@@ -119,7 +122,7 @@ export interface ReconciliationEvaluation {
   status: ReconciliationStatusCode;
   statusLabel: string;
   hasSoftwareMetrics: boolean;
-  attendingDiff: number | null; // Actual attending - Software (C + B)
+  attendingDiff: number | null; // Actual attending - Software (C + B + TC)
   absentDiff: number | null; // Actual absent - Software absent
   totalDiff: number | null; // Actual total - Software totalRecorded
   requiresExplanation: boolean;
@@ -237,32 +240,16 @@ export function aggregateCalendarSessions(
       const sUnreachable = Math.max(0, Number(s.unreachable) || 0);
       const sSupplementary = Math.max(0, Number(s.supplementary) || 0);
 
-      // Regular sessions contribute present & absent; extra off-timetable sessions contribute makeup/supplementary
-      // Also support extra sessions that explicitly carry present/makeup turns
-      if (!s.isExtra) {
-        present += sPresent;
-        absent += sAbsent;
-        unreachable += Math.min(sAbsent, sUnreachable);
-      } else {
-        // Off-timetable makeup/extra session: if the system put turns in makeup or present, include in makeup/present
-        if (sMakeup > 0) {
-          makeup += sMakeup;
-        } else if (sPresent > 0) {
-          makeup += sPresent;
-        }
-        if (sAbsent > 0) {
-          absent += sAbsent;
-          unreachable += Math.min(sAbsent, sUnreachable);
-        }
-      }
-
-      if (!s.isExtra && sMakeup > 0) {
-        makeup += sMakeup;
-      }
+      // Preserve C (present), B (makeup), TC (supplementary), and absent as returned by API without type conversion
+      present += sPresent;
+      makeup += sMakeup;
+      absent += sAbsent;
+      unreachable += Math.min(sAbsent, sUnreachable);
       supplementary += sSupplementary;
     }
 
-    // Calculate unmarked turns for sessions that have ended/started but are not fully marked
+    // Calculate unmarked turns for sessions that have ended/started but are not fully marked.
+    // Note: when recorded is omitted, NEVER include supplementary so TC never offsets unmarked core students.
     if (state === 'missed' || state === 'partial') {
       const expected = typeof s.expected === 'number' && s.expected > 0 ? s.expected : null;
       const recorded =
@@ -280,7 +267,7 @@ export function aggregateCalendarSessions(
     }
   }
 
-  const totalAttending = present + makeup;
+  const totalAttending = present + makeup + supplementary;
   const excusedAbsent = Math.max(0, absent - unreachable);
   const totalRecorded = totalAttending + absent;
 
@@ -302,28 +289,74 @@ export function aggregateCalendarSessions(
     upcomingSessions,
     syncStatus: 'synced',
     syncedAt: syncedAtISO || new Date().toISOString(),
+    calculationVersion: CURRENT_CALCULATION_VERSION,
+  };
+}
+
+/**
+ * Computes recalculated v2 metrics (C + B + TC) for display from any snapshot
+ * without mutating the stored historical snapshot or altering its saved reconciliation outcome.
+ */
+export function getRecalculatedSnapshotMetrics(
+  snap: AttendanceSnapshot
+): AttendanceSnapshot & { isLegacyFormula: boolean } {
+  const supplementary = Math.max(0, Number(snap.supplementary) || 0);
+  const totalAttending = snap.present + snap.makeup + supplementary;
+  const totalRecorded = totalAttending + snap.absent;
+  const isLegacyFormula =
+    typeof snap.calculationVersion !== 'number' ||
+    snap.calculationVersion < CURRENT_CALCULATION_VERSION;
+
+  return {
+    ...snap,
+    supplementary,
+    totalAttending,
+    totalRecorded,
+    isLegacyFormula,
   };
 }
 
 /**
  * Checks if live attendance data has changed compared to a previously saved report's snapshot (Section 9).
+ * Upgrades from v1 (C+B) to v2 (C+B+TC) with identical underlying components do NOT trigger a false alert.
  */
 export function hasAttendanceChangedSinceSnapshot(
   snapshot?: AttendanceSnapshot | null,
   live?: AttendanceSnapshot | AttendanceDailyRecord | null
 ): boolean {
   if (!snapshot || !live) return false;
-  return (
+
+  const snapSupp = Math.max(0, Number(snapshot.supplementary) || 0);
+  const liveSupp = Math.max(0, Number(live.supplementary) || 0);
+
+  if (
     snapshot.present !== live.present ||
     snapshot.makeup !== live.makeup ||
-    snapshot.totalAttending !== live.totalAttending ||
+    snapSupp !== liveSupp ||
     snapshot.absent !== live.absent ||
     snapshot.excusedAbsent !== live.excusedAbsent ||
     snapshot.unreachable !== live.unreachable ||
-    snapshot.supplementary !== live.supplementary ||
-    snapshot.unmarkedCount !== live.unmarkedCount ||
-    snapshot.totalRecorded !== live.totalRecorded
-  );
+    snapshot.unmarkedCount !== live.unmarkedCount
+  ) {
+    return true;
+  }
+
+  const snapVer = typeof snapshot.calculationVersion === 'number' ? snapshot.calculationVersion : 1;
+  const liveVer = typeof live.calculationVersion === 'number' ? live.calculationVersion : 1;
+
+  if (snapVer === liveVer) {
+    return (
+      snapshot.totalAttending !== live.totalAttending ||
+      snapshot.totalRecorded !== live.totalRecorded
+    );
+  }
+
+  const snapV2Attending = snapshot.present + snapshot.makeup + snapSupp;
+  const liveV2Attending = live.present + live.makeup + liveSupp;
+  const snapV2Recorded = snapV2Attending + snapshot.absent;
+  const liveV2Recorded = liveV2Attending + live.absent;
+
+  return snapV2Attending !== liveV2Attending || snapV2Recorded !== liveV2Recorded;
 }
 
 /**
@@ -739,14 +772,18 @@ export function getActualTotalStudents(report: Pick<DailyReport, 'attendingCount
  * or legacy softwareStudentCount on historical reports), or null if no software data exists.
  * Never defaults missing software figures to actual figures (Section 5 & Section 8).
  */
-export function getSoftwareRecordedCountOrNull(
+export function getAvailableSoftwareStudentCount(
   report?: Pick<DailyReport, 'attendanceSnapshot' | 'softwareStudentCount'> | null,
   liveRecord?: AttendanceDailyRecord | null
 ): number | null {
   if (report?.attendanceSnapshot && typeof report.attendanceSnapshot.totalRecorded === 'number') {
     return report.attendanceSnapshot.totalRecorded;
   }
-  if (liveRecord && liveRecord.syncStatus === 'synced' && typeof liveRecord.totalRecorded === 'number') {
+  if (
+    liveRecord &&
+    (liveRecord.syncStatus === 'synced' || liveRecord.syncStatus === 'stale') &&
+    typeof liveRecord.totalRecorded === 'number'
+  ) {
     return liveRecord.totalRecorded;
   }
   if (report && typeof report.softwareStudentCount === 'number') {
@@ -755,7 +792,16 @@ export function getSoftwareRecordedCountOrNull(
   return null;
 }
 
-export function getSoftwareStudentCount(report: Pick<DailyReport, 'attendingCount' | 'absentCount' | 'softwareStudentCount' | 'attendanceSnapshot'>): number {
+export function getSoftwareRecordedCountOrNull(
+  report?: Pick<DailyReport, 'attendanceSnapshot' | 'softwareStudentCount'> | null,
+  liveRecord?: AttendanceDailyRecord | null
+): number | null {
+  return getAvailableSoftwareStudentCount(report, liveRecord);
+}
+
+export function getSoftwareStudentCount(
+  report: Pick<DailyReport, 'attendingCount' | 'absentCount' | 'softwareStudentCount' | 'attendanceSnapshot'>
+): number {
   if (report.attendanceSnapshot && typeof report.attendanceSnapshot.totalRecorded === 'number') {
     return report.attendanceSnapshot.totalRecorded;
   }

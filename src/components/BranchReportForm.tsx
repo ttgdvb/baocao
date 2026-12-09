@@ -6,6 +6,7 @@ import {
   AttendanceDailyRecord,
   AttendanceSnapshot,
   BranchConfig,
+  CURRENT_CALCULATION_VERSION,
   DailyReport,
   evaluateReconciliation,
   formatDateTimeVN,
@@ -13,6 +14,7 @@ import {
   formatNumberVN,
   formatSignedDiffVN,
   getActualTotalStudents,
+  getRecalculatedSnapshotMetrics,
   getTodayISO,
   hasAttendanceChangedSinceSnapshot,
 } from '../types';
@@ -258,6 +260,10 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       upcomingSessions: Math.max(0, Math.round(src.upcomingSessions)),
       syncStatus: String(src.syncStatus || 'synced').slice(0, 30),
       syncedAt: String(src.syncedAt || new Date().toISOString()).slice(0, 40),
+      calculationVersion:
+        typeof src.calculationVersion === 'number'
+          ? src.calculationVersion
+          : CURRENT_CALCULATION_VERSION,
     };
     if (src.signature && src.signature.length >= 16) {
       snap.signature = src.signature.slice(0, 128);
@@ -641,7 +647,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Số HS đi học thực tế <span className="text-red-600">*</span>
+                    Số lượt HS đi học thực tế <span className="text-red-600">*</span>
                   </label>
                   <input
                     type="number"
@@ -658,7 +664,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                    Số HS nghỉ thực tế <span className="text-red-600">*</span>
+                    Số lượt HS nghỉ thực tế <span className="text-red-600">*</span>
                   </label>
                   <input
                     type="number"
@@ -674,9 +680,13 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 </div>
               </div>
 
+              <div className="p-2.5 bg-blue-50/70 border border-blue-200/80 rounded-lg text-[11px] text-blue-950 leading-relaxed">
+                <strong>Lưu ý:</strong> Số lượt đi học thực tế đã bao gồm <strong>học chính (C)</strong>, <strong>học bù (B)</strong> và <strong>học tăng cường (TC)</strong>. Người báo cáo không cần nhập riêng số học sinh tăng cường (hệ thống tự động lấy từ phần mềm).
+              </div>
+
               <div className="p-3 bg-white border border-slate-200 rounded-lg flex items-center justify-between">
                 <span className="text-xs font-medium text-slate-600">
-                  Tổng số học sinh thực tế (Đi học + Nghỉ):
+                  Tổng lượt học sinh thực tế (Đi học + Nghỉ):
                 </span>
                 <span className="font-mono font-bold text-base text-slate-950">
                   {attendingCount.trim() === '' && absentCount.trim() === ''
@@ -729,7 +739,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 </div>
               ) : (
                 <>
-                  <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                     <div className="bg-white border border-blue-200/70 rounded-lg p-2">
                       <div className="text-[11px] text-slate-500">Học chính (C)</div>
                       <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
@@ -742,9 +752,15 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                         {formatNumberVN(activeMetricsForForm.makeup)}
                       </div>
                     </div>
+                    <div className="bg-white border border-blue-200/70 rounded-lg p-2">
+                      <div className="text-[11px] text-slate-500">Học tăng cường (TC)</div>
+                      <div className="font-mono font-bold text-sm text-blue-950 mt-0.5">
+                        {formatNumberVN(activeMetricsForForm.supplementary)}
+                      </div>
+                    </div>
                     <div className="bg-emerald-50/80 border border-emerald-200 rounded-lg p-2">
                       <div className="text-[11px] font-medium text-emerald-800">
-                        Tổng đi học (C+B)
+                        Tổng đi học (C+B+TC)
                       </div>
                       <div className="font-mono font-bold text-sm text-emerald-950 mt-0.5">
                         {formatNumberVN(activeMetricsForForm.totalAttending)}
@@ -752,7 +768,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-center">
                     <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-2">
                       <div className="text-[11px] font-medium text-amber-900">Tổng nghỉ</div>
                       <div className="font-mono font-bold text-sm text-amber-950 mt-0.5">
@@ -769,8 +785,8 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                       <div className="font-mono font-bold text-sm text-slate-900 mt-0.5">
                         {formatNumberVN(activeMetricsForForm.totalRecorded)}
                       </div>
-                      <div className="text-[10px] text-slate-500 mt-0.5">
-                        Tăng cường: {formatNumberVN(activeMetricsForForm.supplementary)}
+                      <div className="text-[10px] text-slate-400 mt-0.5">
+                        C + B + TC + Nghỉ
                       </div>
                     </div>
 
@@ -790,6 +806,20 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {(() => {
+                    const recalc = getRecalculatedSnapshotMetrics(activeMetricsForForm);
+                    if (recalc.isLegacyFormula && recalc.supplementary > 0) {
+                      return (
+                        <div className="p-2 bg-slate-100 border border-slate-200 rounded-lg text-[11px] text-slate-700">
+                          Bản ghi lịch sử lưu theo công thức cũ (C+B). Tính lại theo công thức mới (C+B+TC):{' '}
+                          <strong className="font-mono">{formatNumberVN(recalc.totalAttending)}</strong> lượt đi học /{' '}
+                          <strong className="font-mono">{formatNumberVN(recalc.totalRecorded)}</strong> lượt đã ghi nhận.
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
 
                   <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
                     <span>Cập nhật gần nhất:</span>
@@ -834,21 +864,33 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                     1. Tại thời điểm gửi báo cáo ({formatDateTimeVN(existingReport.attendanceSnapshot.syncedAt)})
                   </div>
                   <div>
-                    Đi học (C+B):{' '}
+                    Đi học (C+B+TC):{' '}
                     <strong>{formatNumberVN(existingReport.attendanceSnapshot.totalAttending)}</strong>{' '}
-                    (Học chính C: {existingReport.attendanceSnapshot.present}, Học bù B:{' '}
-                    {existingReport.attendanceSnapshot.makeup}) · Nghỉ:{' '}
+                    (C: {existingReport.attendanceSnapshot.present}, B:{' '}
+                    {existingReport.attendanceSnapshot.makeup}, TC:{' '}
+                    {existingReport.attendanceSnapshot.supplementary}) · Nghỉ:{' '}
                     <strong>{formatNumberVN(existingReport.attendanceSnapshot.absent)}</strong> · Chưa ĐD:{' '}
                     <strong>{formatNumberVN(existingReport.attendanceSnapshot.unmarkedCount)}</strong>
                   </div>
+                  {(() => {
+                    const recalc = getRecalculatedSnapshotMetrics(existingReport.attendanceSnapshot);
+                    if (recalc.isLegacyFormula && recalc.supplementary > 0) {
+                      return (
+                        <div className="font-sans text-[10px] text-slate-500 mt-1">
+                          Tính lại C+B+TC: {formatNumberVN(recalc.totalAttending)} lượt đi học
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
                 </div>
                 <div className="bg-white border border-blue-200 rounded-lg p-2.5">
                   <div className="font-sans font-semibold text-blue-900 mb-1">
                     2. Số liệu mới nhất ({formatDateTimeVN(liveRecord.syncedAt)})
                   </div>
                   <div>
-                    Đi học (C+B): <strong>{formatNumberVN(liveRecord.totalAttending)}</strong> (Học chính C:{' '}
-                    {liveRecord.present}, Học bù B: {liveRecord.makeup}) · Nghỉ:{' '}
+                    Đi học (C+B+TC): <strong>{formatNumberVN(liveRecord.totalAttending)}</strong> (C:{' '}
+                    {liveRecord.present}, B: {liveRecord.makeup}, TC: {liveRecord.supplementary}) · Nghỉ:{' '}
                     <strong>{formatNumberVN(liveRecord.absent)}</strong> · Chưa ĐD:{' '}
                     <strong>{formatNumberVN(liveRecord.unmarkedCount)}</strong>
                   </div>

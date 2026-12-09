@@ -4,6 +4,7 @@ import path from 'path';
 import {
   AttendanceDailyRecord,
   AttendanceSnapshot,
+  CURRENT_CALCULATION_VERSION,
   IntegrationConfigStatus,
   RawCalendarSession,
   RemoteBranchItem,
@@ -171,12 +172,21 @@ export class VietBacConnectorService {
       const attendanceFile = candidateAttendanceFiles.find((f) => fs.existsSync(f));
       if (attendanceFile) {
         const rawRecords = JSON.parse(fs.readFileSync(attendanceFile, 'utf8'));
+        let evictedLegacyCache = false;
         if (rawRecords && typeof rawRecords === 'object') {
           for (const [key, val] of Object.entries(rawRecords)) {
             if (val && typeof val === 'object') {
-              this.attendanceCache.set(key, val as AttendanceDailyRecord);
+              const rec = val as AttendanceDailyRecord;
+              if (rec.calculationVersion === CURRENT_CALCULATION_VERSION) {
+                this.attendanceCache.set(key, rec);
+              } else {
+                evictedLegacyCache = true;
+              }
             }
           }
+        }
+        if (evictedLegacyCache) {
+          this.saveAttendanceToDisk();
         }
       }
     } catch {
@@ -383,6 +393,7 @@ export class VietBacConnectorService {
 
   private signSnapshot(snap: Omit<AttendanceSnapshot, 'signature'>): string {
     const payload = [
+      snap.calculationVersion ?? CURRENT_CALCULATION_VERSION,
       snap.attendanceBranchId,
       snap.present,
       snap.makeup,
@@ -808,7 +819,14 @@ export class VietBacConnectorService {
       };
     }
 
-    const existingCached = this.attendanceCache.get(recordId) || null;
+    const rawCached = this.attendanceCache.get(recordId) || null;
+    const existingCached =
+      rawCached && rawCached.calculationVersion === CURRENT_CALCULATION_VERSION
+        ? rawCached
+        : null;
+    if (rawCached && !existingCached) {
+      this.attendanceCache.delete(recordId);
+    }
 
     if (!this.config.username || !this.config.password) {
       if (existingCached) {

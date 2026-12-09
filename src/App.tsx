@@ -27,7 +27,7 @@ import {
   formatDateVN,
   formatNumberVN,
   getActualTotalStudents,
-  getSoftwareStudentCount,
+  getAvailableSoftwareStudentCount,
   getTodayISO,
   isAdminEmail,
 } from './types';
@@ -259,29 +259,45 @@ function MainWorkspace() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const activeBranchesCount = branches.filter((b) => b.isActive).length;
+  const activeBranches = branches.filter((b) => b.isActive);
+  const activeBranchesCount = activeBranches.length;
   const totalAttendingToday = reportsForDate.reduce((s, r) => s + r.attendingCount, 0);
   const totalAbsentToday = reportsForDate.reduce((s, r) => s + r.absentCount, 0);
   const totalActualToday = reportsForDate.reduce((s, r) => s + getActualTotalStudents(r), 0);
 
-  const syncedRecordsList = Object.values(attendanceByBranch);
-  const totalSoftwareToday =
-    syncedRecordsList.length > 0
-      ? branches
-          .filter((b) => b.isActive)
-          .reduce((sum, b) => {
-            const live = attendanceByBranch[b.branchCode];
-            const rep = reportsForDate.find((r) => r.branchCode === b.branchCode);
-            if (live) return sum + live.totalRecorded;
-            if (rep?.attendanceSnapshot) return sum + rep.attendanceSnapshot.totalRecorded;
-            if (rep && typeof rep.softwareStudentCount === 'number') {
-              return sum + rep.softwareStudentCount;
-            }
-            return sum;
-          }, 0)
-      : reportsForDate.reduce((s, r) => s + getSoftwareStudentCount(r), 0);
+  let totalSoftwareToday = 0;
+  let hasSoftwareDataToday = false;
+  let totalSupplementaryToday = 0;
+  let hasSupplementaryToday = false;
+  let matchedSoftwareSumToday = 0;
+  let matchedActualSumToday = 0;
+  let hasMatchedPairToday = false;
 
-  const softwareDiffToday = totalSoftwareToday - totalActualToday;
+  for (const b of activeBranches) {
+    const live = attendanceByBranch[b.branchCode] || null;
+    const rep = reportsForDate.find((r) => r.branchCode === b.branchCode) || null;
+    const snapOrLive = rep?.attendanceSnapshot || live || null;
+
+    const swCount = getAvailableSoftwareStudentCount(rep, live);
+    if (swCount !== null) {
+      hasSoftwareDataToday = true;
+      totalSoftwareToday += swCount;
+      if (rep) {
+        hasMatchedPairToday = true;
+        matchedSoftwareSumToday += swCount;
+        matchedActualSumToday += getActualTotalStudents(rep);
+      }
+    }
+
+    if (snapOrLive && typeof snapOrLive.supplementary === 'number') {
+      hasSupplementaryToday = true;
+      totalSupplementaryToday += snapOrLive.supplementary;
+    }
+  }
+
+  const softwareDiffToday = hasMatchedPairToday
+    ? matchedSoftwareSumToday - matchedActualSumToday
+    : null;
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 pb-20 md:pb-0">
@@ -434,8 +450,8 @@ function MainWorkspace() {
                 </div>
               </div>
 
-              {/* Bottom row: 2x2 Grid on Mobile, 4-col on Desktop */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4">
+              {/* Bottom row: Responsive KPI Grid (5 cards) */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 sm:gap-3">
                 <div className="bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
                   <div className="text-[11px] text-slate-500">Số phiếu đã gửi</div>
                   <div className="font-mono font-bold text-sm sm:text-base text-slate-900 mt-0.5">
@@ -458,11 +474,19 @@ function MainWorkspace() {
                   </div>
                 </div>
 
-                <div className="bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
+                <div className="bg-blue-50/60 border border-blue-200/70 rounded-lg px-3 py-2">
+                  <div className="text-[11px] text-blue-900">Học tăng cường (TC)</div>
+                  <div className="font-mono font-bold text-sm sm:text-base text-blue-950 mt-0.5">
+                    {hasSupplementaryToday ? formatNumberVN(totalSupplementaryToday) : '—'}
+                  </div>
+                </div>
+
+                <div className="col-span-2 sm:col-span-1 bg-slate-50 border border-slate-200/70 rounded-lg px-3 py-2">
                   <div className="text-[11px] text-slate-500">Phần mềm / Thực tế</div>
                   <div className="font-mono font-bold text-sm sm:text-base text-slate-900 mt-0.5 truncate">
-                    {formatNumberVN(totalSoftwareToday)}/{formatNumberVN(totalActualToday)}{' '}
-                    {(reportsForDate.length > 0 || syncedRecordsList.length > 0) && (
+                    {hasSoftwareDataToday ? formatNumberVN(totalSoftwareToday) : '—'}/
+                    {formatNumberVN(totalActualToday)}{' '}
+                    {softwareDiffToday !== null && (
                       <span
                         className={`text-xs font-normal ${
                           softwareDiffToday === 0

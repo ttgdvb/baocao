@@ -15,7 +15,7 @@ import {
   formatNumberVN,
   formatSignedDiffVN,
   getActualTotalStudents,
-  getSoftwareStudentCount,
+  getRecalculatedSnapshotMetrics,
   getTodayISO,
   hasAttendanceChangedSinceSnapshot,
 } from '../types';
@@ -200,29 +200,67 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   // Software totals across branches that have software metrics (or legacy softwareStudentCount)
   let sumSwPresent = 0;
   let sumSwMakeup = 0;
+  let sumSwSupplementary = 0;
   let sumSwAttending = 0;
   let sumSwAbsent = 0;
   let sumSwUnmarked = 0;
   let hasAnyRichSoftwareMetrics = false;
+  let hasAnyLegacySoftwareTotal = false;
 
   for (const row of allRows) {
     if (row.effectiveSoftware) {
       hasAnyRichSoftwareMetrics = true;
       sumSwPresent += row.effectiveSoftware.present;
       sumSwMakeup += row.effectiveSoftware.makeup;
+      sumSwSupplementary += row.effectiveSoftware.supplementary || 0;
       sumSwAttending += row.effectiveSoftware.totalAttending;
       sumSwAbsent += row.effectiveSoftware.absent;
       sumSwUnmarked += row.effectiveSoftware.unmarkedCount;
+    } else if (row.legacySoftwareTotal !== null) {
+      hasAnyLegacySoftwareTotal = true;
     }
   }
 
-  const totalSoftwareStudents = hasAnyRichSoftwareMetrics
-    ? sumSwAttending + sumSwAbsent
-    : orderedSubmittedReports.reduce((sum, r) => sum + getSoftwareStudentCount(r), 0);
+  const hasAnySoftwareAtAll = hasAnyRichSoftwareMetrics || hasAnyLegacySoftwareTotal;
 
-  const totalSoftwareDiff = totalSoftwareStudents - totalActualStudents;
-  const totalAttendingDiff = hasAnyRichSoftwareMetrics ? totalAttending - sumSwAttending : null;
-  const totalAbsentDiff = hasAnyRichSoftwareMetrics ? totalAbsent - sumSwAbsent : null;
+  const totalSoftwareStudents = allRows.reduce(
+    (sum, r) =>
+      sum +
+      (r.effectiveSoftware
+        ? r.effectiveSoftware.totalRecorded
+        : r.legacySoftwareTotal ?? 0),
+    0
+  );
+
+  // Compute system-wide discrepancies ONLY across branches that have BOTH submitted report AND software metrics
+  const matchedRichRows = allRows.filter((r) => r.report && r.effectiveSoftware);
+  const matchedAnyRows = allRows.filter(
+    (r) => r.report && (r.effectiveSoftware || r.legacySoftwareTotal !== null)
+  );
+
+  const totalSoftwareDiff =
+    matchedAnyRows.length > 0
+      ? matchedAnyRows.reduce(
+          (sum, r) =>
+            sum +
+            (r.effectiveSoftware
+              ? r.effectiveSoftware.totalRecorded
+              : r.legacySoftwareTotal ?? 0),
+          0
+        ) - matchedAnyRows.reduce((sum, r) => sum + getActualTotalStudents(r.report!), 0)
+      : null;
+
+  const totalAttendingDiff =
+    matchedRichRows.length > 0
+      ? matchedRichRows.reduce((sum, r) => sum + r.report!.attendingCount, 0) -
+        matchedRichRows.reduce((sum, r) => sum + r.effectiveSoftware!.totalAttending, 0)
+      : null;
+
+  const totalAbsentDiff =
+    matchedRichRows.length > 0
+      ? matchedRichRows.reduce((sum, r) => sum + r.report!.absentCount, 0) -
+        matchedRichRows.reduce((sum, r) => sum + r.effectiveSoftware!.absent, 0)
+      : null;
 
   const formattedDate = formatDateVN(selectedDate);
   const paddedReportCount = String(totalReportsCount).padStart(2, '0');
@@ -267,22 +305,27 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       };
     }
 
+    const softwareBreakdownSuffix = hasAnyRichSoftwareMetrics
+      ? ` (Học chính C: ${formatNumberVN(sumSwPresent)}, Học bù B: ${formatNumberVN(
+          sumSwMakeup
+        )}, Học tăng cường TC: ${formatNumberVN(sumSwSupplementary)}, Tổng đi học C+B+TC: ${formatNumberVN(
+          sumSwAttending
+        )}, Nghỉ PM: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatNumberVN(
+          sumSwUnmarked
+        )})`
+      : '';
+
+    const softwareCountText = hasAnySoftwareAtAll
+      ? `${formatNumberVN(totalSoftwareStudents)} lượt học sinh${softwareBreakdownSuffix}`
+      : 'chưa có dữ liệu đồng bộ';
+
     if (discrepancyRows.length === 0 && countIncomplete === 0) {
       const p1 = `Trong ngày ${formattedDate}, tổng số học sinh thực tế tại ${paddedReportCount} cơ sở đã gửi báo cáo là ${formatNumberVN(
         totalActualStudents
-      )} học sinh, số lượng ghi nhận trên phần mềm là ${formatNumberVN(
-        totalSoftwareStudents
-      )} lượt học sinh${
-        hasAnyRichSoftwareMetrics
-          ? ` (Học chính C: ${formatNumberVN(sumSwPresent)}, Học bù B: ${formatNumberVN(
-              sumSwMakeup
-            )}, Nghỉ: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatNumberVN(
-              sumSwUnmarked
-            )})`
-          : ''
-      }.`;
-      const p2 =
-        'Các cơ sở đã thực hiện cập nhật đầy đủ sĩ số và điểm danh trên phần mềm theo đúng quy định.';
+      )} lượt học sinh, số lượng ghi nhận trên phần mềm là ${softwareCountText}.`;
+      const p2 = hasAnySoftwareAtAll
+        ? 'Các cơ sở đã thực hiện cập nhật đầy đủ sĩ số và điểm danh trên phần mềm theo đúng quy định.'
+        : 'Hệ thống đang chờ đồng bộ số liệu điểm danh tự động từ phần mềm.';
       return {
         introParagraphs: [p1, p2],
         discrepancyIntro: null,
@@ -293,19 +336,9 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       };
     }
 
-    const summaryLine = `Theo số liệu đối soát ngày ${formattedDate}, tổng số học sinh thực tế (đi học + xin nghỉ) là ${formatNumberVN(
+    const summaryLine = `Theo số liệu đối soát ngày ${formattedDate}, tổng số lượt học sinh thực tế (đi học + xin nghỉ) tại ${paddedReportCount} cơ sở đã nộp báo cáo là ${formatNumberVN(
       totalActualStudents
-    )} học sinh, tổng số lượt ghi nhận trên phần mềm là ${formatNumberVN(
-      totalSoftwareStudents
-    )}${
-      hasAnyRichSoftwareMetrics
-        ? ` (Học chính C: ${formatNumberVN(sumSwPresent)}, Học bù B: ${formatNumberVN(
-            sumSwMakeup
-          )}, Nghỉ PM: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatNumberVN(
-            sumSwUnmarked
-          )})`
-        : ''
-    }.`;
+    )} lượt, tổng số lượt ghi nhận trên phần mềm là ${softwareCountText}.`;
 
     const discrepancyIntro =
       discrepancyRows.length > 0
@@ -322,10 +355,12 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         const reason = r.discrepancyReason || r.softwareDeploymentNotes || 'Đang rà soát';
 
         items.push({
-          label: 'Đi học',
+          label: 'Đi học (C+B+TC)',
           value: `Thực tế ${formatNumberVN(r.attendingCount)} — Phần mềm ${formatNumberVN(
             row.effectiveSoftware.totalAttending
-          )} (lệch ${attDiff})`,
+          )} (C: ${formatNumberVN(row.effectiveSoftware.present)}, B: ${formatNumberVN(
+            row.effectiveSoftware.makeup
+          )}, TC: ${formatNumberVN(row.effectiveSoftware.supplementary)}) (lệch ${attDiff})`,
         });
         items.push({
           label: 'Xin nghỉ',
@@ -351,7 +386,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         }
       } else {
         const actual = getActualTotalStudents(r);
-        const sw = getSoftwareStudentCount(r);
+        const sw = row.legacySoftwareTotal ?? 0;
         const diff = sw - actual;
         items.push({
           label: 'Tổng sĩ số',
@@ -545,14 +580,19 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
 
     const overviewParagraph = `Trong ngày ${formattedDate}, có ${paddedReportCount} cơ sở gửi báo cáo, ghi nhận ${formatNumberVN(
       totalAttending
-    )} học sinh đi học và ${formatNumberVN(totalAbsent)} học sinh xin nghỉ.${highestPart}`;
+    )} lượt học sinh đi học và ${formatNumberVN(totalAbsent)} lượt học sinh xin nghỉ.${highestPart}`;
+
+    const tcNote =
+      hasAnyRichSoftwareMetrics && sumSwSupplementary > 0
+        ? ` (trong đó ghi nhận ${formatNumberVN(sumSwSupplementary)} lượt học tăng cường TC)`
+        : '';
 
     const softwareSummaryParagraph =
       discrepancyRows.length === 0
-        ? `Công tác triển khai phần mềm tại các cơ sở đạt đồng bộ giữa số lượng học sinh thực tế (${formatNumberVN(
+        ? `Công tác triển khai phần mềm tại các cơ sở đạt đồng bộ giữa số lượt học sinh thực tế (${formatNumberVN(
             totalActualStudents
-          )} HS) và dữ liệu trên phần mềm.`
-        : `Về công tác đối soát điểm danh phần mềm, hiện còn ${discrepancyRows.length} cơ sở đang rà soát điều chỉnh độ lệch số liệu.`;
+          )} lượt) và dữ liệu trên phần mềm${tcNote}.`
+        : `Về công tác đối soát điểm danh phần mềm${tcNote}, hiện còn ${discrepancyRows.length} cơ sở đang rà soát điều chỉnh độ lệch số liệu.`;
 
     const abnormalTeacherReports = orderedSubmittedReports.filter(
       (r) =>
@@ -644,13 +684,23 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       `NGÀY ${formattedDate}`,
       '',
       'I. TÌNH HÌNH CHUNG',
-      `Có ${paddedReportCount} phiếu báo cáo theo ngày báo cáo ${formattedDate}. Tổng số học sinh đi học thực tế là ${formatNumberVN(
+      `Có ${paddedReportCount} phiếu báo cáo theo ngày báo cáo ${formattedDate}. Tổng số lượt học sinh đi học thực tế là ${formatNumberVN(
         totalAttending
       )} và học sinh xin nghỉ là ${formatNumberVN(
         totalAbsent
-      )} (tổng sĩ số thực tế: ${formatNumberVN(
+      )} (tổng lượt thực tế: ${formatNumberVN(
         totalActualStudents
-      )}, số lượt trên phần mềm: ${formatNumberVN(totalSoftwareStudents)}).`,
+      )}, số lượt ghi nhận trên phần mềm: ${
+        hasAnySoftwareAtAll ? formatNumberVN(totalSoftwareStudents) : 'Chưa có dữ liệu'
+      }${
+        hasAnyRichSoftwareMetrics
+          ? ` — gồm Học chính C: ${formatNumberVN(sumSwPresent)}, Học bù B: ${formatNumberVN(
+              sumSwMakeup
+            )}, Tăng cường TC: ${formatNumberVN(sumSwSupplementary)}, Nghỉ PM: ${formatNumberVN(
+              sumSwAbsent
+            )}, Chưa ĐD: ${formatNumberVN(sumSwUnmarked)}`
+          : ''
+      }).`,
       '',
       'II. BẢNG ĐỐI SOÁT CHI TIẾT THEO CƠ SỞ',
       ...allRows.map((row) => {
@@ -660,7 +710,8 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         const absActual = r ? formatNumberVN(r.absentCount) : 'Chưa gửi';
         const cStr = sw ? formatNumberVN(sw.present) : '—';
         const bStr = sw ? formatNumberVN(sw.makeup) : '—';
-        const cbStr = sw
+        const tcStr = sw ? formatNumberVN(sw.supplementary) : '—';
+        const cbTcStr = sw
           ? formatNumberVN(sw.totalAttending)
           : row.legacySoftwareTotal !== null
           ? formatNumberVN(row.legacySoftwareTotal)
@@ -674,7 +725,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
 
         return `• ${row.branch.branchName} [${
           r ? 'Đã gửi' : 'Chưa gửi'
-        } | ${row.evaluation.statusLabel}]: Đi học TT ${attActual} | Nghỉ TT ${absActual} | PM (Học chính C: ${cStr}, Học bù B: ${bStr}, Tổng C+B: ${cbStr}, Nghỉ: ${absSwStr}, Chưa ĐD: ${unmarkedStr}) | Lệch đi học: ${attDiffStr} | Lệch nghỉ: ${absDiffStr} | Nguyên nhân/Ghi chú: ${reasonStr}`;
+        } | ${row.evaluation.statusLabel}]: Đi học TT ${attActual} | Nghỉ TT ${absActual} | PM (Học chính C: ${cStr}, Học bù B: ${bStr}, Học tăng cường TC: ${tcStr}, Tổng C+B+TC: ${cbTcStr}, Nghỉ: ${absSwStr}, Chưa ĐD: ${unmarkedStr}) | Lệch đi học: ${attDiffStr} | Lệch nghỉ: ${absDiffStr} | Nguyên nhân/Ghi chú: ${reasonStr}`;
       }),
       '',
       'III. TÌNH HÌNH TRIỂN KHAI PHẦN MỀM & ĐỐI SOÁT SỐ LIỆU HỌC SINH',
@@ -700,13 +751,14 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     const headers = [
       'Ngày báo cáo',
       'Tên cơ sở',
-      'Số đi học thực tế',
-      'Số nghỉ thực tế',
+      'Đi học thực tế',
+      'Nghỉ thực tế',
       'Học chính (C) trên phần mềm',
       'Học bù (B) trên phần mềm',
-      'Tổng C+B',
-      'Số nghỉ trên phần mềm',
-      'Số chưa điểm danh',
+      'Học tăng cường (TC) trên phần mềm',
+      'Tổng đi học (C+B+TC)',
+      'Nghỉ trên phần mềm',
+      'Chưa điểm danh',
       'Chênh lệch đi học (TT - PM)',
       'Chênh lệch nghỉ (TT - PM)',
       'Nguyên nhân chênh lệch',
@@ -728,6 +780,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         r ? String(r.absentCount) : '',
         sw ? String(sw.present) : '',
         sw ? String(sw.makeup) : '',
+        sw ? String(sw.supplementary) : '',
         sw ? String(sw.totalAttending) : row.legacySoftwareTotal !== null ? String(row.legacySoftwareTotal) : '',
         sw ? String(sw.absent) : '',
         sw ? String(sw.unmarkedCount) : '',
@@ -1051,14 +1104,16 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           <p className="font-document text-sm sm:text-base text-slate-900 leading-relaxed mb-4">
             Có <span className="font-mono font-semibold">{paddedReportCount}</span> phiếu báo cáo
             theo ngày báo cáo <span className="font-mono">{formattedDate}</span>. Theo số liệu ghi
-            nhận trong các phiếu, tổng số học sinh đi học thực tế là{' '}
+            nhận trong các phiếu, tổng số lượt học sinh đi học thực tế là{' '}
             <span className="font-mono font-semibold">{formatNumberVN(totalAttending)}</span> và học
             sinh xin nghỉ là{' '}
-            <span className="font-mono font-semibold">{formatNumberVN(totalAbsent)}</span> (tổng số
-            học sinh thực tế là{' '}
+            <span className="font-mono font-semibold">{formatNumberVN(totalAbsent)}</span> (tổng
+            lượt thực tế là{' '}
             <span className="font-mono font-semibold">{formatNumberVN(totalActualStudents)}</span>,
             tổng số lượt ghi nhận trên phần mềm là{' '}
-            <span className="font-mono font-semibold">{formatNumberVN(totalSoftwareStudents)}</span>
+            <span className="font-mono font-semibold">
+              {hasAnySoftwareAtAll ? formatNumberVN(totalSoftwareStudents) : '—'}
+            </span>
             ). Số liệu được tổng hợp theo đúng cột “NGÀY BÁO CÁO”.
           </p>
 
@@ -1083,12 +1138,20 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
               </div>
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
-              <div className="text-[11px] font-bold text-slate-700">ĐI HỌC PM (C+B)</div>
+              <div className="text-[11px] font-bold text-slate-700">ĐI HỌC PM (C+B+TC)</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
                 {hasAnyRichSoftwareMetrics
                   ? formatNumberVN(sumSwAttending)
-                  : formatNumberVN(totalSoftwareStudents)}
+                  : hasAnySoftwareAtAll
+                  ? formatNumberVN(totalSoftwareStudents)
+                  : '—'}
               </div>
+              {hasAnyRichSoftwareMetrics && (
+                <div className="font-sans text-[10px] text-slate-600 mt-0.5">
+                  C: {formatNumberVN(sumSwPresent)} · B: {formatNumberVN(sumSwMakeup)} · TC:{' '}
+                  {formatNumberVN(sumSwSupplementary)}
+                </div>
+              )}
             </div>
             <div className="border border-slate-900 p-2.5 text-center">
               <div className="text-[11px] font-bold text-slate-700">NGHỈ TRÊN PM</div>
@@ -1099,7 +1162,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             <div className="border border-slate-900 p-2.5 text-center">
               <div className="text-[11px] font-bold text-slate-700">CHƯA ĐIỂM DANH</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
-                {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '0'}
+                {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '—'}
               </div>
             </div>
           </div>
@@ -1119,7 +1182,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     HỌC SINH XIN NGHỈ (TT)
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
-                    TỔNG C+B TRÊN PM
+                    TỔNG C+B+TC TRÊN PM
                   </th>
                   <th className="border border-slate-900 px-3 py-2 text-center font-bold">
                     SỐ NGHỈ TRÊN PM
@@ -1140,18 +1203,26 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
                     {formatNumberVN(totalAbsent)}
                   </td>
-                  <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
-                    {hasAnyRichSoftwareMetrics
-                      ? `${formatNumberVN(sumSwAttending)} (Học chính: ${formatNumberVN(
-                          sumSwPresent
-                        )} | Học bù: ${formatNumberVN(sumSwMakeup)})`
-                      : formatNumberVN(totalSoftwareStudents)}
+                  <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-sm">
+                    {hasAnyRichSoftwareMetrics ? (
+                      <div>
+                        <div className="text-base">{formatNumberVN(sumSwAttending)}</div>
+                        <div className="font-sans text-[11px] font-normal text-slate-700 mt-0.5">
+                          C: {formatNumberVN(sumSwPresent)} | B: {formatNumberVN(sumSwMakeup)} | TC:{' '}
+                          {formatNumberVN(sumSwSupplementary)}
+                        </div>
+                      </div>
+                    ) : hasAnySoftwareAtAll ? (
+                      formatNumberVN(totalSoftwareStudents)
+                    ) : (
+                      '—'
+                    )}
                   </td>
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
                     {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
                   </td>
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
-                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '0'}
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '—'}
                   </td>
                 </tr>
               </tbody>
@@ -1159,7 +1230,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           </div>
         </div>
 
-        {/* SECTION II: BẢNG ĐỐI SOÁT THEO CƠ SỞ (Section 7 - 13 Columns) */}
+        {/* SECTION II: BẢNG ĐỐI SOÁT THEO CƠ SỞ (14 Columns) */}
         <div className="mb-6 sm:mb-7">
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-2.5">
             II. TỔNG HỢP THEO CƠ SỞ & ĐỐI SOÁT SỐ LIỆU ĐIỂM DANH
@@ -1233,8 +1304,10 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                         {sw ? (
                           <>
                             <div className="font-mono">
-                              C+B: <strong>{formatNumberVN(sw.totalAttending)}</strong> (Học chính:{' '}
-                              {sw.present}, Học bù: {sw.makeup})
+                              C+B+TC: <strong>{formatNumberVN(sw.totalAttending)}</strong>
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-700">
+                              C: {sw.present} · B: {sw.makeup} · TC: {sw.supplementary}
                             </div>
                             <div className="font-mono">
                               Nghỉ: <strong>{formatNumberVN(sw.absent)}</strong> · Chưa ĐD:{' '}
@@ -1288,12 +1361,12 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             )}
           </div>
 
-          {/* Desktop & Print 13-Column Reconciliation Table for Section II */}
+          {/* Desktop & Print 14-Column Reconciliation Table for Section II */}
           <div className="hidden md:block print:block overflow-x-auto">
-            <table className="w-full border-collapse border border-slate-900 font-document text-xs sm:text-[13px]">
+            <table className="w-full border-collapse border border-slate-900 font-document text-xs print:text-[10.5px]">
               <thead>
                 <tr className="bg-slate-100/90 text-slate-950">
-                  <th className="border border-slate-900 px-2 py-2 text-left font-bold">
+                  <th className="border border-slate-900 px-1.5 py-2 text-left font-bold">
                     Tên cơ sở
                   </th>
                   <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
@@ -1308,8 +1381,11 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                   <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
                     Học bù (B)
                   </th>
+                  <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
+                    Học tăng cường (TC)
+                  </th>
                   <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/80">
-                    Tổng C+B
+                    Tổng đi học (C+B+TC)
                   </th>
                   <th className="border border-slate-900 px-1.5 py-2 text-center font-bold bg-blue-50/50">
                     Nghỉ (PM)
@@ -1323,8 +1399,8 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                   <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
                     Lệch nghỉ
                   </th>
-                  <th className="border border-slate-900 px-2 py-2 text-left font-bold min-w-[160px]">
-                    Nguyên nhân chênh lệch / Ghi chú
+                  <th className="border border-slate-900 px-2 py-2 text-left font-bold min-w-[140px]">
+                    Nguyên nhân chênh lệch
                   </th>
                   <th className="border border-slate-900 px-1.5 py-2 text-center font-bold">
                     Trạng thái đồng bộ
@@ -1338,7 +1414,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                 {filteredRows.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={13}
+                      colSpan={14}
                       className="border border-slate-900 px-4 py-6 text-center font-sans text-sm text-slate-500"
                     >
                       Không có cơ sở nào khớp với bộ lọc đang chọn.
@@ -1359,13 +1435,15 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                         ? getActualTotalStudents(report) - row.legacySoftwareTotal
                         : null;
 
+                    const recalcInfo = sw ? getRecalculatedSnapshotMetrics(sw) : null;
+
                     return (
                       <tr
                         key={branch.branchCode}
                         className="group hover:bg-slate-50/80 transition-colors"
                       >
                         {/* 1. Tên cơ sở */}
-                        <td className="border border-slate-900 px-2 py-2 align-middle font-bold whitespace-nowrap">
+                        <td className="border border-slate-900 px-1.5 py-2 align-middle font-bold whitespace-nowrap">
                           <div className="flex items-center justify-between gap-1">
                             <span>{branch.branchName}</span>
                             <button
@@ -1388,7 +1466,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 2. Số đi học thực tế */}
+                        {/* 2. Đi học thực tế */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle">
                           {report ? (
                             formatNumberVN(report.attendingCount)
@@ -1397,7 +1475,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 3. Số nghỉ thực tế */}
+                        {/* 3. Nghỉ thực tế */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle">
                           {report ? (
                             formatNumberVN(report.absentCount)
@@ -1406,7 +1484,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 4. Số C trên phần mềm */}
+                        {/* 4. Học chính (C) */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
                           {sw ? (
                             formatNumberVN(sw.present)
@@ -1415,7 +1493,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 5. Số B trên phần mềm */}
+                        {/* 5. Học bù (B) */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
                           {sw ? (
                             formatNumberVN(sw.makeup)
@@ -1424,10 +1502,29 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 6. Tổng C+B */}
+                        {/* 6. Học tăng cường (TC) */}
+                        <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
+                          {sw ? (
+                            formatNumberVN(sw.supplementary)
+                          ) : (
+                            <span className="text-slate-400 font-sans text-xs">—</span>
+                          )}
+                        </td>
+
+                        {/* 7. Tổng đi học (C+B+TC) */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle bg-blue-50/40">
                           {sw ? (
-                            formatNumberVN(sw.totalAttending)
+                            <div>
+                              <span>{formatNumberVN(sw.totalAttending)}</span>
+                              {recalcInfo?.isLegacyFormula && recalcInfo.supplementary > 0 && (
+                                <div
+                                  className="text-[10px] font-sans font-normal text-slate-500"
+                                  title="Số liệu lưu theo công thức cũ (C+B); giá trị tính lại theo công thức mới (C+B+TC)"
+                                >
+                                  (Tính lại: {formatNumberVN(recalcInfo.totalAttending)})
+                                </div>
+                              )}
+                            </div>
                           ) : row.legacySoftwareTotal !== null ? (
                             <span title="Tổng số HS trên phần mềm (bản ghi lịch sử)">
                               {formatNumberVN(row.legacySoftwareTotal)}
@@ -1437,7 +1534,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 7. Số nghỉ trên phần mềm */}
+                        {/* 8. Nghỉ trên phần mềm */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20">
                           {sw ? (
                             formatNumberVN(sw.absent)
@@ -1446,7 +1543,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 8. Số chưa điểm danh */}
+                        {/* 9. Chưa điểm danh */}
                         <td
                           className={`border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20 ${
                             sw && sw.unmarkedCount > 0 ? 'text-red-800 font-bold' : ''
@@ -1459,7 +1556,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 9. Chênh lệch đi học */}
+                        {/* 10. Lệch đi học */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle">
                           {evaluation.attendingDiff !== null ? (
                             <span
@@ -1484,7 +1581,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 10. Chênh lệch nghỉ */}
+                        {/* 11. Lệch nghỉ */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center font-mono font-semibold align-middle">
                           {evaluation.absentDiff !== null ? (
                             <span
@@ -1499,7 +1596,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 11. Nguyên nhân chênh lệch / Ghi chú */}
+                        {/* 12. Nguyên nhân chênh lệch */}
                         <td className="border border-slate-900 px-2 py-2 align-middle text-xs leading-snug">
                           {report ? (
                             <div className="space-y-0.5">
@@ -1520,7 +1617,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 12. Trạng thái đồng bộ */}
+                        {/* 13. Trạng thái đồng bộ */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center align-middle">
                           {renderSyncBadge(row)}
                           {sw?.syncedAt && (
@@ -1530,7 +1627,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                           )}
                         </td>
 
-                        {/* 13. Trạng thái gửi báo cáo */}
+                        {/* 14. Trạng thái gửi báo cáo */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center align-middle whitespace-nowrap">
                           {report ? (
                             <span className="inline-block text-[11px] font-sans font-semibold text-emerald-800">
@@ -1552,10 +1649,10 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                 )}
               </tbody>
 
-              {/* System-wide Totals Footer Row */}
+              {/* System-wide Totals Footer Row (14 columns) */}
               <tfoot>
                 <tr className="bg-slate-100 font-bold text-slate-950">
-                  <td className="border border-slate-900 px-2 py-2 text-left">
+                  <td className="border border-slate-900 px-1.5 py-2 text-left">
                     TỔNG TOÀN HỆ THỐNG ({paddedReportCount}/{String(activeBranches.length).padStart(2, '0')} CS)
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
@@ -1571,27 +1668,36 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwMakeup) : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwSupplementary) : '—'}
+                  </td>
+                  <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
                     {hasAnyRichSoftwareMetrics
                       ? formatNumberVN(sumSwAttending)
-                      : formatNumberVN(totalSoftwareStudents)}
+                      : hasAnySoftwareAtAll
+                      ? formatNumberVN(totalSoftwareStudents)
+                      : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
                     {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
-                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '0'}
+                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
                     {totalAttendingDiff !== null
                       ? formatSignedDiffVN(totalAttendingDiff)
-                      : formatSignedDiffVN(-totalSoftwareDiff)}
+                      : totalSoftwareDiff !== null
+                      ? formatSignedDiffVN(-totalSoftwareDiff)
+                      : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
                     {totalAbsentDiff !== null ? formatSignedDiffVN(totalAbsentDiff) : '—'}
                   </td>
                   <td colSpan={3} className="border border-slate-900 px-2 py-2 text-left text-xs font-normal">
                     Tổng thực tế: <strong className="font-mono">{formatNumberVN(totalActualStudents)}</strong> · Tổng ghi nhận PM:{' '}
-                    <strong className="font-mono">{formatNumberVN(totalSoftwareStudents)}</strong>
+                    <strong className="font-mono">
+                      {hasAnySoftwareAtAll ? formatNumberVN(totalSoftwareStudents) : '—'}
+                    </strong>
                   </td>
                 </tr>
               </tfoot>

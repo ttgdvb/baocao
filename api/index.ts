@@ -53,6 +53,8 @@ function resolveWritableDataDir(): string {
   }
 }
 
+const CURRENT_CALCULATION_VERSION = 2;
+
 interface AttendanceSnapshot {
   attendanceBranchId: string;
   present: number;
@@ -72,6 +74,7 @@ interface AttendanceSnapshot {
   syncStatus: string;
   syncedAt: string;
   signature?: string;
+  calculationVersion?: number;
 }
 
 interface AttendanceDailyRecord extends AttendanceSnapshot {
@@ -235,29 +238,33 @@ function aggregateCalendarSessions(
       const u = Math.min(a, Math.max(0, Number(s.unreachable) || 0));
       const sup = Math.max(0, Number(s.supplementary) || 0);
 
+      // Preserve C, B, TC, and absent as returned by API without type conversion
       present += p;
       makeup += m;
       absent += a;
       unreachable += u;
       supplementary += sup;
+    }
 
-      if (state === 'partial') {
-        const exp = Math.max(0, Number(s.expected) || 0);
-        const rec =
-          s.recorded !== undefined && s.recorded !== null
-            ? Math.max(0, Number(s.recorded) || 0)
-            : p + a;
-        unmarkedCount += Math.max(0, exp - rec);
+    // Calculate unmarked turns for sessions that have ended/started but are not fully marked.
+    // Note: when recorded is omitted, NEVER include supplementary so TC never offsets unmarked core students.
+    if (state === 'missed' || state === 'partial') {
+      const expected = typeof s.expected === 'number' && s.expected > 0 ? s.expected : null;
+      const recorded =
+        typeof s.recorded === 'number' && s.recorded >= 0
+          ? s.recorded
+          : (Number(s.present) || 0) + (Number(s.absent) || 0) + (Number(s.makeup) || 0);
+
+      if (expected !== null) {
+        const diffUnmarked = Math.max(0, expected - recorded);
+        unmarkedCount += diffUnmarked > 0 ? diffUnmarked : 1;
+      } else {
+        unmarkedCount += 1;
       }
-    } else {
-      const exp = Math.max(0, Number(s.expected) || 0);
-      const rec = Math.max(0, Number(s.recorded) || 0);
-      const diff = Math.max(0, exp - rec);
-      unmarkedCount += diff > 0 ? diff : exp;
     }
   }
 
-  const totalAttending = present + makeup;
+  const totalAttending = present + makeup + supplementary;
   const excusedAbsent = Math.max(0, absent - unreachable);
   const totalRecorded = totalAttending + absent;
 
@@ -279,6 +286,7 @@ function aggregateCalendarSessions(
     upcomingSessions,
     syncStatus: 'synced',
     syncedAt: syncedAtISO || new Date().toISOString(),
+    calculationVersion: CURRENT_CALCULATION_VERSION,
   };
 }
 
@@ -406,12 +414,21 @@ class ServerlessVietBacService {
       const attendanceFile = candidateAttendanceFiles.find((f) => fs.existsSync(f));
       if (attendanceFile) {
         const rawRecords = JSON.parse(fs.readFileSync(attendanceFile, 'utf8'));
+        let evictedLegacyCache = false;
         if (rawRecords && typeof rawRecords === 'object') {
           for (const [key, val] of Object.entries(rawRecords)) {
             if (val && typeof val === 'object') {
-              this.attendanceCache.set(key, val as AttendanceDailyRecord);
+              const rec = val as AttendanceDailyRecord;
+              if (rec.calculationVersion === CURRENT_CALCULATION_VERSION) {
+                this.attendanceCache.set(key, rec);
+              } else {
+                evictedLegacyCache = true;
+              }
             }
           }
+        }
+        if (evictedLegacyCache) {
+          this.saveAttendanceToDisk();
         }
       }
     } catch {
@@ -947,7 +964,7 @@ class ServerlessVietBacService {
     const result: Record<string, AttendanceDailyRecord> = {};
     const prefix = `${reportDate}_`;
     for (const [key, record] of this.attendanceCache.entries()) {
-      if (key.startsWith(prefix)) {
+      if (key.startsWith(prefix) && record.calculationVersion === CURRENT_CALCULATION_VERSION) {
         result[record.branchCode] = record;
       }
     }
@@ -956,6 +973,7 @@ class ServerlessVietBacService {
 
   private computeSnapshotSignature(snap: AttendanceSnapshot): string {
     const raw = [
+      snap.calculationVersion ?? CURRENT_CALCULATION_VERSION,
       snap.attendanceBranchId,
       snap.present,
       snap.makeup,
@@ -971,6 +989,7 @@ class ServerlessVietBacService {
       snap.partialSessions,
       snap.missedSessions,
       snap.upcomingSessions,
+      snap.syncedAt,
     ].join('|');
     return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 48);
   }
@@ -1002,17 +1021,22 @@ class ServerlessVietBacService {
       };
     }
 
+    const rawCached = this.attendanceCache.get(recordId) || null;
+    const cached =
+      rawCached && rawCached.calculationVersion === CURRENT_CALCULATION_VERSION ? rawCached : null;
+    if (rawCached && !cached) {
+      this.attendanceCache.delete(recordId);
+    }
+
     if (!this.config.username || !this.config.password) {
-      const existing = this.attendanceCache.get(recordId) || null;
       return {
         branchCode,
         status: 'not_configured',
-        record: existing ? { ...existing, isStale: true } : null,
+        record: cached ? { ...cached, isStale: true } : null,
         errorMessage: 'Admin chưa cấu hình tài khoản kết nối API trong mục Cài đặt tích hợp.',
       };
     }
 
-    const cached = this.attendanceCache.get(recordId);
     const cacheTtlMs = Math.max(15_000, (this.config.syncIntervalSec || 60) * 1000);
     if (!forceRefresh && cached && cached.syncedAt && !cached.isStale) {
       const ageMs = Date.now() - new Date(cached.syncedAt).getTime();

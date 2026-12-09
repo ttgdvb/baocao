@@ -35,7 +35,7 @@
         },
         "softwareStudentCount": {
           "type": "integer",
-          "description": "Tổng số lượt học sinh đã ghi nhận trên phần mềm (C + B + nghỉ)"
+          "description": "Tổng số lượt học sinh đã ghi nhận trên phần mềm (C + B + TC + nghỉ)"
         },
         "softwareDeploymentNotes": {
           "type": "string",
@@ -233,7 +233,7 @@
         },
         "totalAttending": {
           "type": "integer",
-          "description": "Tổng số lượt đi học (C + B)"
+          "description": "Tổng số lượt đi học (C + B + TC)"
         },
         "absent": {
           "type": "integer",
@@ -249,7 +249,7 @@
         },
         "supplementary": {
           "type": "integer",
-          "description": "Số lượt học tăng cường"
+          "description": "Số lượt học tăng cường (TC)"
         },
         "unmarkedCount": {
           "type": "integer",
@@ -257,7 +257,7 @@
         },
         "totalRecorded": {
           "type": "integer",
-          "description": "Tổng số lượt đã ghi nhận (C + B + nghỉ)"
+          "description": "Tổng số lượt đã ghi nhận (C + B + TC + nghỉ)"
         },
         "dueSessions": {
           "type": "integer",
@@ -290,6 +290,10 @@
           "description": "Thời gian đồng bộ ISO string",
           "minLength": 10,
           "maxLength": 40
+        },
+        "calculationVersion": {
+          "type": "integer",
+          "description": "Phiên bản công thức tổng hợp (2: C + B + TC)"
         }
       },
       "required": [

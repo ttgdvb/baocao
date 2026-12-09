@@ -84,20 +84,21 @@ service cloud.firestore {
           'upcomingSessions',
           'syncStatus',
           'syncedAt',
-          'signature'
+          'signature',
+          'calculationVersion'
         ]) &&
         snap.attendanceBranchId is string &&
         snap.attendanceBranchId.size() >= 1 &&
         snap.attendanceBranchId.size() <= 64 &&
         snap.present is int && snap.present >= 0 && snap.present <= 100000 &&
         snap.makeup is int && snap.makeup >= 0 && snap.makeup <= 100000 &&
-        snap.totalAttending is int && snap.totalAttending >= 0 && snap.totalAttending <= 200000 &&
+        snap.totalAttending is int && snap.totalAttending >= 0 && snap.totalAttending <= 300000 &&
         snap.absent is int && snap.absent >= 0 && snap.absent <= 100000 &&
         snap.excusedAbsent is int && snap.excusedAbsent >= 0 && snap.excusedAbsent <= 100000 &&
         snap.unreachable is int && snap.unreachable >= 0 && snap.unreachable <= 100000 &&
         snap.supplementary is int && snap.supplementary >= 0 && snap.supplementary <= 100000 &&
         snap.unmarkedCount is int && snap.unmarkedCount >= 0 && snap.unmarkedCount <= 100000 &&
-        snap.totalRecorded is int && snap.totalRecorded >= 0 && snap.totalRecorded <= 300000 &&
+        snap.totalRecorded is int && snap.totalRecorded >= 0 && snap.totalRecorded <= 400000 &&
         snap.dueSessions is int && snap.dueSessions >= 0 && snap.dueSessions <= 10000 &&
         snap.markedSessions is int && snap.markedSessions >= 0 && snap.markedSessions <= 10000 &&
         snap.partialSessions is int && snap.partialSessions >= 0 && snap.partialSessions <= 10000 &&
@@ -105,7 +106,8 @@ service cloud.firestore {
         snap.upcomingSessions is int && snap.upcomingSessions >= 0 && snap.upcomingSessions <= 10000 &&
         snap.syncStatus is string && snap.syncStatus.size() >= 1 && snap.syncStatus.size() <= 30 &&
         snap.syncedAt is string && snap.syncedAt.size() >= 10 && snap.syncedAt.size() <= 40 &&
-        (!('signature' in snap) || (snap.signature is string && snap.signature.size() >= 16 && snap.signature.size() <= 128));
+        (!('signature' in snap) || (snap.signature is string && snap.signature.size() >= 16 && snap.signature.size() <= 128)) &&
+        (!('calculationVersion' in snap) || (snap.calculationVersion is int && snap.calculationVersion >= 1 && snap.calculationVersion <= 10));
     }
 
     // 3. Entity Validation Blueprints
@@ -161,7 +163,7 @@ service cloud.firestore {
       data.absentCount is int &&
       data.absentCount >= 0 &&
       data.absentCount <= 50000 &&
-      (!('softwareStudentCount' in data) || (data.softwareStudentCount is int && data.softwareStudentCount >= 0 && data.softwareStudentCount <= 300000)) &&
+      (!('softwareStudentCount' in data) || (data.softwareStudentCount is int && data.softwareStudentCount >= 0 && data.softwareStudentCount <= 400000)) &&
       (!('softwareDeploymentNotes' in data) || (data.softwareDeploymentNotes is string && data.softwareDeploymentNotes.size() >= 1 && data.softwareDeploymentNotes.size() <= 1000)) &&
       (!('discrepancyReason' in data) || (data.discrepancyReason is string && data.discrepancyReason.size() >= 1 && data.discrepancyReason.size() <= 1000)) &&
       (!('remediationPlan' in data) || (data.remediationPlan is string && data.remediationPlan.size() >= 1 && data.remediationPlan.size() <= 1000)) &&

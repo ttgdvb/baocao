@@ -4,7 +4,7 @@ import {
   formatDateVN,
   formatNumberVN,
   getActualTotalStudents,
-  getSoftwareStudentCount,
+  getAvailableSoftwareStudentCount,
 } from '../types';
 import { ArrowRight, FileText } from 'lucide-react';
 
@@ -21,6 +21,12 @@ interface DaySummary {
   totalAbsent: number;
   totalActual: number;
   totalSoftware: number;
+  hasSoftwareData: boolean;
+  matchedSoftwareSum: number;
+  matchedActualSum: number;
+  hasMatchedPair: boolean;
+  totalSupplementary: number;
+  hasSupplementaryData: boolean;
   urgentCount: number;
   branchesSubmitted: string[];
 }
@@ -36,7 +42,9 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
   recentReports.forEach((r) => {
     const existing = groupedMap.get(r.reportDate);
     const actual = getActualTotalStudents(r);
-    const sw = getSoftwareStudentCount(r);
+    const sw = getAvailableSoftwareStudentCount(r);
+    const hasSupp = typeof r.attendanceSnapshot?.supplementary === 'number';
+    const suppVal = hasSupp ? r.attendanceSnapshot!.supplementary : 0;
 
     if (!existing) {
       groupedMap.set(r.reportDate, {
@@ -45,7 +53,13 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
         totalAttending: r.attendingCount,
         totalAbsent: r.absentCount,
         totalActual: actual,
-        totalSoftware: sw,
+        totalSoftware: sw ?? 0,
+        hasSoftwareData: sw !== null,
+        matchedSoftwareSum: sw ?? 0,
+        matchedActualSum: sw !== null ? actual : 0,
+        hasMatchedPair: sw !== null,
+        totalSupplementary: suppVal,
+        hasSupplementaryData: hasSupp,
         urgentCount: r.hasUrgentIssue ? 1 : 0,
         branchesSubmitted: [r.branchName],
       });
@@ -54,7 +68,17 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
       existing.totalAttending += r.attendingCount;
       existing.totalAbsent += r.absentCount;
       existing.totalActual += actual;
-      existing.totalSoftware += sw;
+      if (sw !== null) {
+        existing.hasSoftwareData = true;
+        existing.totalSoftware += sw;
+        existing.hasMatchedPair = true;
+        existing.matchedSoftwareSum += sw;
+        existing.matchedActualSum += actual;
+      }
+      if (hasSupp) {
+        existing.hasSupplementaryData = true;
+        existing.totalSupplementary += suppVal;
+      }
       if (r.hasUrgentIssue) existing.urgentCount += 1;
       if (!existing.branchesSubmitted.includes(r.branchName)) {
         existing.branchesSubmitted.push(r.branchName);
@@ -74,7 +98,7 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
             Lịch sử báo cáo tổng hợp theo ngày
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Tra cứu nhanh số liệu tổng hợp học sinh đi học, xin nghỉ và đối soát trên phần mềm (Không cần đăng nhập)
+            Tra cứu nhanh số liệu tổng hợp học sinh đi học, học tăng cường, xin nghỉ và đối soát trên phần mềm (Không cần đăng nhập)
           </p>
         </div>
         <div className="text-xs text-slate-500 font-mono">
@@ -96,7 +120,9 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
           <div className="md:hidden space-y-3">
             {summaries.map((day) => {
               const isCurrent = day.reportDate === selectedDate;
-              const diff = day.totalSoftware - day.totalActual;
+              const diff = day.hasMatchedPair
+                ? day.matchedSoftwareSum - day.matchedActualSum
+                : null;
 
               return (
                 <div
@@ -123,7 +149,7 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 rounded-lg p-2 border border-slate-200/70">
+                  <div className="grid grid-cols-2 gap-2 text-center bg-slate-50 rounded-lg p-2 border border-slate-200/70">
                     <div>
                       <div className="text-[11px] text-slate-500">Đi học</div>
                       <div className="font-mono font-bold text-xs text-emerald-800 mt-0.5">
@@ -137,20 +163,29 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
                       </div>
                     </div>
                     <div>
+                      <div className="text-[11px] text-slate-500">Tăng cường (TC)</div>
+                      <div className="font-mono font-bold text-xs text-blue-950 mt-0.5">
+                        {day.hasSupplementaryData ? formatNumberVN(day.totalSupplementary) : '—'}
+                      </div>
+                    </div>
+                    <div>
                       <div className="text-[11px] text-slate-500">PM / Thực tế</div>
                       <div className="font-mono font-bold text-xs text-slate-900 mt-0.5">
-                        {formatNumberVN(day.totalSoftware)}/{formatNumberVN(day.totalActual)}{' '}
-                        <span
-                          className={
-                            diff === 0
-                              ? 'text-emerald-700'
-                              : diff > 0
-                              ? 'text-blue-800'
-                              : 'text-amber-800'
-                          }
-                        >
-                          ({diff === 0 ? 'Khớp' : diff > 0 ? `+${diff}` : diff})
-                        </span>
+                        {day.hasSoftwareData ? formatNumberVN(day.totalSoftware) : '—'}/
+                        {formatNumberVN(day.totalActual)}{' '}
+                        {diff !== null && (
+                          <span
+                            className={
+                              diff === 0
+                                ? 'text-emerald-700'
+                                : diff > 0
+                                ? 'text-blue-800'
+                                : 'text-amber-800'
+                            }
+                          >
+                            ({diff === 0 ? 'Khớp' : diff > 0 ? `+${diff}` : diff})
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -170,10 +205,11 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
                 <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
                   <th className="py-3 px-3">Ngày báo cáo</th>
                   <th className="py-3 px-3 text-right">Số phiếu</th>
-                  <th className="py-3 px-3 text-right">HS đi học</th>
-                  <th className="py-3 px-3 text-right">HS xin nghỉ</th>
-                  <th className="py-3 px-3 text-right">Tổng HS thực tế</th>
-                  <th className="py-3 px-3 text-right">HS trên phần mềm</th>
+                  <th className="py-3 px-3 text-right">Đi học TT</th>
+                  <th className="py-3 px-3 text-right">Nghỉ TT</th>
+                  <th className="py-3 px-3 text-right">Tăng cường (TC)</th>
+                  <th className="py-3 px-3 text-right">Tổng HS TT</th>
+                  <th className="py-3 px-3 text-right">Tổng ghi nhận PM</th>
                   <th className="py-3 px-3 text-right">Chênh lệch</th>
                   <th className="py-3 px-3">Các cơ sở đã gửi</th>
                   <th className="py-3 px-3 text-right">Thao tác</th>
@@ -182,7 +218,9 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
               <tbody className="divide-y divide-slate-100 text-sm">
                 {summaries.map((day) => {
                   const isCurrent = day.reportDate === selectedDate;
-                  const diff = day.totalSoftware - day.totalActual;
+                  const diff = day.hasMatchedPair
+                    ? day.matchedSoftwareSum - day.matchedActualSum
+                    : null;
 
                   return (
                     <tr
@@ -208,14 +246,19 @@ export const ReportHistoryView: React.FC<ReportHistoryViewProps> = ({
                       <td className="py-3 px-3 text-right font-mono text-amber-800">
                         {formatNumberVN(day.totalAbsent)}
                       </td>
+                      <td className="py-3 px-3 text-right font-mono font-semibold text-blue-950">
+                        {day.hasSupplementaryData ? formatNumberVN(day.totalSupplementary) : '—'}
+                      </td>
                       <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900">
                         {formatNumberVN(day.totalActual)}
                       </td>
                       <td className="py-3 px-3 text-right font-mono font-semibold text-slate-900">
-                        {formatNumberVN(day.totalSoftware)}
+                        {day.hasSoftwareData ? formatNumberVN(day.totalSoftware) : '—'}
                       </td>
                       <td className="py-3 px-3 text-right font-mono">
-                        {diff === 0 ? (
+                        {diff === null ? (
+                          <span className="text-slate-400">—</span>
+                        ) : diff === 0 ? (
                           <span className="text-emerald-700">0 (Khớp)</span>
                         ) : diff > 0 ? (
                           <span className="text-blue-800 font-semibold">+{formatNumberVN(diff)}</span>
