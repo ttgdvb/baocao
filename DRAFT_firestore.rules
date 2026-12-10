@@ -76,6 +76,7 @@ service cloud.firestore {
           'unreachable',
           'supplementary',
           'unmarkedCount',
+          'unmarkedStatus',
           'totalRecorded',
           'dueSessions',
           'markedSessions',
@@ -98,6 +99,7 @@ service cloud.firestore {
         snap.unreachable is int && snap.unreachable >= 0 && snap.unreachable <= 100000 &&
         snap.supplementary is int && snap.supplementary >= 0 && snap.supplementary <= 100000 &&
         snap.unmarkedCount is int && snap.unmarkedCount >= 0 && snap.unmarkedCount <= 100000 &&
+        (!('unmarkedStatus' in snap) || (snap.unmarkedStatus is string && snap.unmarkedStatus.size() >= 1 && snap.unmarkedStatus.size() <= 16 && (snap.unmarkedStatus == 'known' || snap.unmarkedStatus == 'unknown'))) &&
         snap.totalRecorded is int && snap.totalRecorded >= 0 && snap.totalRecorded <= 400000 &&
         snap.dueSessions is int && snap.dueSessions >= 0 && snap.dueSessions <= 10000 &&
         snap.markedSessions is int && snap.markedSessions >= 0 && snap.markedSessions <= 10000 &&

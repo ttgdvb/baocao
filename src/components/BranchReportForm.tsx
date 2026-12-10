@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { User } from 'firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
@@ -6,7 +6,6 @@ import {
   AttendanceDailyRecord,
   AttendanceSnapshot,
   BranchConfig,
-  CURRENT_CALCULATION_VERSION,
   DailyReport,
   evaluateReconciliation,
   formatDateTimeVN,
@@ -17,6 +16,7 @@ import {
   getRecalculatedSnapshotMetrics,
   getTodayISO,
   hasAttendanceChangedSinceSnapshot,
+  toCleanSnapshot,
 } from '../types';
 import { syncAttendanceForBranches } from '../services/attendanceApi';
 import {
@@ -98,55 +98,107 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
 
   const selectedBranchObj = branches.find((b) => b.branchCode === branchCode) || null;
   const existingReport = reportsForDate.find((r) => r.branchCode === branchCode);
-  const liveRecord = attendanceByBranch[branchCode] || null;
+  const rawLiveRecord = attendanceByBranch[branchCode] || null;
+  const liveRecord =
+    rawLiveRecord &&
+    rawLiveRecord.reportDate === selectedDate &&
+    (!selectedBranchObj?.attendanceBranchId ||
+      rawLiveRecord.attendanceBranchId === selectedBranchObj.attendanceBranchId.trim())
+      ? rawLiveRecord
+      : null;
 
-  // Trigger automated attendance sync for the selected branch & date
+  const selectedDateRef = useRef(selectedDate);
+  selectedDateRef.current = selectedDate;
+  const branchCodeRef = useRef(branchCode);
+  branchCodeRef.current = branchCode;
+  const selectedAttendanceBranchIdRef = useRef(selectedBranchObj?.attendanceBranchId?.trim() || '');
+  selectedAttendanceBranchIdRef.current = selectedBranchObj?.attendanceBranchId?.trim() || '';
+  const branchSyncSeqRef = useRef<number>(0);
+  const branchSyncAbortRef = useRef<AbortController | null>(null);
+
+  // Trigger automated attendance sync for the selected branch & date with race-condition protection
   const triggerBranchSync = useCallback(
     async (forceRefresh = false): Promise<AttendanceDailyRecord | null> => {
       if (!selectedBranchObj) return null;
-      if (!selectedBranchObj.attendanceBranchId) {
+      const targetBranchCode = selectedBranchObj.branchCode;
+      const targetAttendanceBranchId = selectedBranchObj.attendanceBranchId?.trim() || '';
+      const targetDate = selectedDate;
+
+      if (!targetAttendanceBranchId) {
         setSyncError(null);
         return null;
       }
+
+      if (branchSyncAbortRef.current) {
+        branchSyncAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      branchSyncAbortRef.current = controller;
+      const reqSeq = ++branchSyncSeqRef.current;
+
+      const isCurrentContext = () =>
+        !controller.signal.aborted &&
+        reqSeq === branchSyncSeqRef.current &&
+        selectedDateRef.current === targetDate &&
+        branchCodeRef.current === targetBranchCode &&
+        selectedAttendanceBranchIdRef.current === targetAttendanceBranchId;
 
       setIsSyncing(true);
       setSyncError(null);
       try {
         const res = await syncAttendanceForBranches({
-          reportDate: selectedDate,
+          reportDate: targetDate,
           branches: [selectedBranchObj],
           forceRefresh,
           requireBranchAuth: false,
+          signal: controller.signal,
         });
+        if (!isCurrentContext()) return null;
+
         if (res.recordsByBranch) {
           onAttendanceUpdated(res.recordsByBranch);
         }
-        const branchRes = res.results?.find((r) => r.branchCode === branchCode);
+        const branchRes = res.results?.find((r) => r.branchCode === targetBranchCode);
         if (branchRes && (branchRes.status === 'error' || branchRes.status === 'stale')) {
           setSyncError(branchRes.errorMessage || 'Không thể làm mới dữ liệu điểm danh từ máy chủ.');
         } else if (branchRes && branchRes.status === 'not_configured') {
           setSyncError(branchRes.errorMessage || 'Admin chưa cấu hình tài khoản kết nối API.');
         }
-        return branchRes?.record || res.recordsByBranch?.[branchCode] || null;
+        return branchRes?.record || res.recordsByBranch?.[targetBranchCode] || null;
       } catch (err) {
-        setSyncError(
-          err instanceof Error ? err.message : 'Lỗi kết nối khi tải dữ liệu điểm danh.'
-        );
-        return attendanceByBranch[branchCode] || null;
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return null;
+        }
+        if (isCurrentContext()) {
+          setSyncError(
+            err instanceof Error ? err.message : 'Lỗi kết nối khi tải dữ liệu điểm danh.'
+          );
+        }
+        return attendanceByBranch[targetBranchCode] || null;
       } finally {
-        setIsSyncing(false);
+        if (reqSeq === branchSyncSeqRef.current) {
+          setIsSyncing(false);
+        }
       }
     },
-    [selectedBranchObj, selectedDate, branchCode, onAttendanceUpdated, attendanceByBranch]
+    [selectedBranchObj, selectedDate, onAttendanceUpdated, attendanceByBranch]
   );
 
   // Sync automatically on open, when branchCode changes, or when selectedDate changes, plus 60s interval
   useEffect(() => {
+    setSyncError(null);
     triggerBranchSync(false);
     const intervalId = window.setInterval(() => {
       triggerBranchSync(false);
     }, 60_000);
-    return () => window.clearInterval(intervalId);
+    return () => {
+      window.clearInterval(intervalId);
+      if (branchSyncAbortRef.current) {
+        branchSyncAbortRef.current.abort();
+        branchSyncAbortRef.current = null;
+      }
+      branchSyncSeqRef.current += 1;
+    };
   }, [branchCode, selectedDate, selectedBranchObj?.attendanceBranchId]);
 
   // Populate form state when switching branch/date or loading existing report
@@ -212,6 +264,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     liveAttendance: liveRecord,
     savedSnapshot: liveRecord ? null : existingReport?.attendanceSnapshot || null,
     connectionError: Boolean(syncError && !activeMetricsForForm),
+    preferLatest: true,
   });
 
   const snapshotChangedAfterSubmit = hasAttendanceChangedSinceSnapshot(
@@ -239,36 +292,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         setIssuesAndProposals('');
       }
     }
-  };
-
-  const toCleanSnapshot = (src: AttendanceSnapshot | AttendanceDailyRecord): AttendanceSnapshot => {
-    const snap: AttendanceSnapshot = {
-      attendanceBranchId: String(src.attendanceBranchId),
-      present: Math.max(0, Math.round(src.present)),
-      makeup: Math.max(0, Math.round(src.makeup)),
-      totalAttending: Math.max(0, Math.round(src.totalAttending)),
-      absent: Math.max(0, Math.round(src.absent)),
-      excusedAbsent: Math.max(0, Math.round(src.excusedAbsent)),
-      unreachable: Math.max(0, Math.round(src.unreachable)),
-      supplementary: Math.max(0, Math.round(src.supplementary)),
-      unmarkedCount: Math.max(0, Math.round(src.unmarkedCount)),
-      totalRecorded: Math.max(0, Math.round(src.totalRecorded)),
-      dueSessions: Math.max(0, Math.round(src.dueSessions)),
-      markedSessions: Math.max(0, Math.round(src.markedSessions)),
-      partialSessions: Math.max(0, Math.round(src.partialSessions)),
-      missedSessions: Math.max(0, Math.round(src.missedSessions)),
-      upcomingSessions: Math.max(0, Math.round(src.upcomingSessions)),
-      syncStatus: String(src.syncStatus || 'synced').slice(0, 30),
-      syncedAt: String(src.syncedAt || new Date().toISOString()).slice(0, 40),
-      calculationVersion:
-        typeof src.calculationVersion === 'number'
-          ? src.calculationVersion
-          : CURRENT_CALCULATION_VERSION,
-    };
-    if (src.signature && src.signature.length >= 16) {
-      snap.signature = src.signature.slice(0, 128);
-    }
-    return snap;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -792,14 +815,19 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
 
                     <div
                       className={`border rounded-lg p-2 ${
-                        activeMetricsForForm.unmarkedCount > 0
+                        activeMetricsForForm.unmarkedCount > 0 ||
+                        activeMetricsForForm.unmarkedStatus === 'unknown'
                           ? 'bg-red-50/80 border-red-200 text-red-900'
                           : 'bg-white border-blue-200/70 text-slate-900'
                       }`}
                     >
                       <div className="text-[11px] font-medium">Chưa điểm danh</div>
                       <div className="font-mono font-bold text-sm mt-0.5">
-                        {formatNumberVN(activeMetricsForForm.unmarkedCount)}
+                        {activeMetricsForForm.unmarkedStatus === 'unknown'
+                          ? activeMetricsForForm.unmarkedCount > 0
+                            ? `${formatNumberVN(activeMetricsForForm.unmarkedCount)}+ (Chưa XĐ)`
+                            : 'Chưa XĐ'
+                          : formatNumberVN(activeMetricsForForm.unmarkedCount)}
                       </div>
                       <div className="text-[10px] opacity-80 mt-0.5">
                         Sắp diễn ra: {formatNumberVN(activeMetricsForForm.upcomingSessions)} ca
@@ -870,7 +898,13 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                     {existingReport.attendanceSnapshot.makeup}, TC:{' '}
                     {existingReport.attendanceSnapshot.supplementary}) · Nghỉ:{' '}
                     <strong>{formatNumberVN(existingReport.attendanceSnapshot.absent)}</strong> · Chưa ĐD:{' '}
-                    <strong>{formatNumberVN(existingReport.attendanceSnapshot.unmarkedCount)}</strong>
+                    <strong>
+                      {existingReport.attendanceSnapshot.unmarkedStatus === 'unknown'
+                        ? existingReport.attendanceSnapshot.unmarkedCount > 0
+                          ? `${formatNumberVN(existingReport.attendanceSnapshot.unmarkedCount)}+ (Chưa XĐ)`
+                          : 'Chưa XĐ'
+                        : formatNumberVN(existingReport.attendanceSnapshot.unmarkedCount)}
+                    </strong>
                   </div>
                   {(() => {
                     const recalc = getRecalculatedSnapshotMetrics(existingReport.attendanceSnapshot);
@@ -892,7 +926,13 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                     Đi học (C+B+TC): <strong>{formatNumberVN(liveRecord.totalAttending)}</strong> (C:{' '}
                     {liveRecord.present}, B: {liveRecord.makeup}, TC: {liveRecord.supplementary}) · Nghỉ:{' '}
                     <strong>{formatNumberVN(liveRecord.absent)}</strong> · Chưa ĐD:{' '}
-                    <strong>{formatNumberVN(liveRecord.unmarkedCount)}</strong>
+                    <strong>
+                      {liveRecord.unmarkedStatus === 'unknown'
+                        ? liveRecord.unmarkedCount > 0
+                          ? `${formatNumberVN(liveRecord.unmarkedCount)}+ (Chưa XĐ)`
+                          : 'Chưa XĐ'
+                        : formatNumberVN(liveRecord.unmarkedCount)}
+                    </strong>
                   </div>
                 </div>
               </div>

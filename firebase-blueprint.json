@@ -255,6 +255,12 @@
           "type": "integer",
           "description": "Số lượt học sinh chưa được điểm danh trong các buổi đã diễn ra"
         },
+        "unmarkedStatus": {
+          "type": "string",
+          "enum": ["known", "unknown"],
+          "maxLength": 16,
+          "description": "Trạng thái xác định chính xác số chưa điểm danh (known | unknown)"
+        },
         "totalRecorded": {
           "type": "integer",
           "description": "Tổng số lượt đã ghi nhận (C + B + TC + nghỉ)"
@@ -293,7 +299,7 @@
         },
         "calculationVersion": {
           "type": "integer",
-          "description": "Phiên bản công thức tổng hợp (2: C + B + TC)"
+          "description": "Phiên bản công thức tổng hợp (3: chuẩn hóa C + B + TC & unmarkedStatus)"
         }
       },
       "required": [

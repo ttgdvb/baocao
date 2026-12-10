@@ -15,7 +15,15 @@ export type SyncStatus =
   | 'not_configured'
   | 'not_updated';
 
-export const CURRENT_CALCULATION_VERSION = 2;
+export const CURRENT_CALCULATION_VERSION = 3;
+
+export type AttendanceSessionState =
+  | 'marked'
+  | 'partial'
+  | 'missed'
+  | 'upcoming'
+  | 'moved'
+  | 'notTaught';
 
 export interface AttendanceSnapshot {
   attendanceBranchId: string;
@@ -27,6 +35,7 @@ export interface AttendanceSnapshot {
   unreachable: number;
   supplementary: number;
   unmarkedCount: number;
+  unmarkedStatus?: 'known' | 'unknown';
   totalRecorded: number;
   dueSessions: number;
   markedSessions: number;
@@ -48,6 +57,7 @@ export interface AttendanceDailyRecord extends AttendanceSnapshot {
   isStale?: boolean;
   errorMessage?: string;
   updatedAt?: string;
+  dataSource?: 'api' | 'cache' | 'stale_cache';
 }
 
 export interface DailyReport {
@@ -131,58 +141,191 @@ export interface ReconciliationEvaluation {
   latestLiveMetrics: AttendanceDailyRecord | null;
 }
 
+export interface RawCalendarClass {
+  classId: number | string;
+  name?: string;
+  type?: string;
+  gradeLevel?: number | string | null;
+  subjectId?: number | string | null;
+  subjectName?: string | null;
+  teachers?: unknown[];
+}
+
 export interface RawCalendarSession {
-  date?: string;
-  classId?: number | string;
-  shiftId?: number | string;
   sessionId?: number | string | null;
-  state?: 'marked' | 'partial' | 'missed' | 'upcoming' | 'moved' | string;
+  classId?: number | string;
+  date?: string;
+  shiftId?: number | string;
+  shiftName?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  state?: AttendanceSessionState | string;
   due?: boolean;
   isExtra?: boolean;
   present?: number | null;
   makeup?: number | null;
+  supplementary?: number | null;
   absent?: number | null;
   unreachable?: number | null;
-  supplementary?: number | null;
+  absentMadeUp?: number | null;
+  unreachableMadeUp?: number | null;
   expected?: number | null;
   recorded?: number | null;
+  movedTo?: { date?: string; shiftId?: number | string } | string | null;
+  movedFrom?: { date?: string; shiftId?: number | string } | string | null;
+  markedAt?: string | null;
+  markedBy?: string | null;
+  markedByRole?: string | null;
+  // Optional direct unmarked fields if server ever supplies them directly
+  unmarked?: number | null;
+  unmarkedCount?: number | null;
+}
+
+export interface RawCalendarResponse {
+  classes: RawCalendarClass[];
+  sessions: RawCalendarSession[];
+}
+
+export interface SessionEvaluationLog {
+  sessionId: number | string | null;
+  classId: number | string | null;
+  date: string;
+  shiftId: number | string | null;
+  state: string;
+  due: boolean | null;
+  isExtra: boolean | null;
+  expected: number | null;
+  recorded: number | null;
+  present: number | null;
+  makeup: number | null;
+  supplementary: number | null;
+  absent: number | null;
+  includedInAttendanceTotals: boolean;
+  includedInMarkingTotals: boolean;
+  exclusionReason: string | null;
+}
+
+export interface AggregateCalendarOptions {
+  syncedAtISO?: string;
+  onSessionEvaluated?: (log: SessionEvaluationLog) => void;
+  onDuplicateConflict?: (info: {
+    uniqueKey: string;
+    sessionId: number | string | null;
+    reason: string;
+  }) => void;
+}
+
+function getNormalizedSessionTimestamp(val?: string | null): number {
+  if (!val) return -1;
+  const t = Date.parse(val);
+  return Number.isFinite(t) ? t : -1;
+}
+
+function areSessionRecordsEquivalent(a: RawCalendarSession, b: RawCalendarSession): boolean {
+  return (
+    String(a.state || '').toLowerCase() === String(b.state || '').toLowerCase() &&
+    Boolean(a.due) === Boolean(b.due) &&
+    Boolean(a.isExtra) === Boolean(b.isExtra) &&
+    (a.present ?? null) === (b.present ?? null) &&
+    (a.makeup ?? null) === (b.makeup ?? null) &&
+    (a.supplementary ?? null) === (b.supplementary ?? null) &&
+    (a.absent ?? null) === (b.absent ?? null) &&
+    (a.unreachable ?? null) === (b.unreachable ?? null) &&
+    (a.expected ?? null) === (b.expected ?? null) &&
+    (a.recorded ?? null) === (b.recorded ?? null) &&
+    (a.markedAt ?? null) === (b.markedAt ?? null)
+  );
+}
+
+function choosePreferredDuplicateSession(
+  prev: RawCalendarSession,
+  next: RawCalendarSession
+): RawCalendarSession {
+  const prevMarkedAt = getNormalizedSessionTimestamp(prev.markedAt);
+  const nextMarkedAt = getNormalizedSessionTimestamp(next.markedAt);
+  if (nextMarkedAt !== prevMarkedAt) {
+    return nextMarkedAt > prevMarkedAt ? next : prev;
+  }
+
+  const prevHasSid = prev.sessionId !== undefined && prev.sessionId !== null && String(prev.sessionId) !== '';
+  const nextHasSid = next.sessionId !== undefined && next.sessionId !== null && String(next.sessionId) !== '';
+  if (nextHasSid !== prevHasSid) {
+    return nextHasSid ? next : prev;
+  }
+
+  const prevState = String(prev.state || '').toLowerCase();
+  const nextState = String(next.state || '').toLowerCase();
+  const stateRank = (st: string) =>
+    st === 'marked' ? 4 : st === 'partial' ? 3 : st === 'missed' ? 2 : st === 'upcoming' ? 1 : 0;
+  if (stateRank(nextState) !== stateRank(prevState)) {
+    return stateRank(nextState) > stateRank(prevState) ? next : prev;
+  }
+
+  // Fallback to the latest entry returned by the API without picking simply by recorded size
+  return next;
 }
 
 /**
  * Aggregates raw calendar sessions from `/api/class-sessions/calendar` for a specific reportDate.
- * Rules enforced (Section 4):
- * - Deduplicate sessions by `${date}:${classId}:${shiftId}:${sessionId ?? "slot"}`.
- * - Ignore moved sessions (`state === "moved"`).
- * - Include off-timetable makeup/extra sessions (`isExtra === true`).
- * - Distinguish upcoming sessions (`state === "upcoming"`) from ended/due sessions that are unmarked (`missed` or `partial`).
- * - Count student turns (lượt học sinh), not unique students.
+ * Standardized rules:
+ * - Separate attendance turn totals (C, B, TC, absent) from marking obligation totals (dueSessions, unmarkedCount).
+ * - Deduplicate by concrete sessionId when non-null, and preserve distinct null-sessionId slots (by class, shift, isExtra, time, state, movedFrom).
+ * - Never exclude valid C/B/TC/absent turns just because due === false or isExtra === true.
+ * - Never deduct absentMadeUp from absent, and never convert between present/makeup/supplementary.
+ * - Ignore moved and notTaught sessions for attendance & marking obligations.
+ * - Never fabricate unmarkedCount (+1 when diff=0, +1 when expected=null, or deducing recorded from present+absent+makeup).
  */
 export function aggregateCalendarSessions(
   rawSessions: RawCalendarSession[],
   reportDate: string,
   attendanceBranchId: string,
-  syncedAtISO?: string
+  syncedAtISOOrOptions?: string | AggregateCalendarOptions
 ): AttendanceSnapshot {
+  const opts: AggregateCalendarOptions =
+    typeof syncedAtISOOrOptions === 'string'
+      ? { syncedAtISO: syncedAtISOOrOptions }
+      : syncedAtISOOrOptions || {};
+
   const dedupedMap = new Map<string, RawCalendarSession>();
 
   for (const s of rawSessions || []) {
-    if (!s) continue;
+    if (!s || typeof s !== 'object') continue;
     const sessionDate = typeof s.date === 'string' ? s.date.slice(0, 10) : reportDate;
     if (sessionDate !== reportDate) continue;
 
+    const hasSessionId =
+      s.sessionId !== undefined && s.sessionId !== null && String(s.sessionId).trim() !== '';
+
     const classKey = s.classId !== undefined && s.classId !== null ? String(s.classId) : 'c0';
     const shiftKey = s.shiftId !== undefined && s.shiftId !== null ? String(s.shiftId) : 's0';
-    const sessKey =
-      s.sessionId !== undefined && s.sessionId !== null ? String(s.sessionId) : 'slot';
-    const uniqueKey = `${sessionDate}:${classKey}:${shiftKey}:${sessKey}`;
+    const extraKey = s.isExtra ? 'extra' : 'regular';
+    const timeKey = `${s.startTime || ''}-${s.endTime || ''}`;
+    const stateKey = String(s.state || '').toLowerCase();
+    const movedFromKey = s.movedFrom ? JSON.stringify(s.movedFrom) : '';
+
+    const uniqueKey = hasSessionId
+      ? `sid:${sessionDate}:${String(s.sessionId).trim()}`
+      : `slot:${sessionDate}:${classKey}:${shiftKey}:${extraKey}:${timeKey}:${stateKey}:${movedFromKey}`;
 
     if (!dedupedMap.has(uniqueKey)) {
       dedupedMap.set(uniqueKey, s);
     } else {
-      // Prefer a session entry with a concrete sessionId or more recorded data
       const prev = dedupedMap.get(uniqueKey)!;
-      if ((s.recorded || 0) > (prev.recorded || 0) || (s.state === 'marked' && prev.state !== 'marked')) {
-        dedupedMap.set(uniqueKey, s);
+      if (!areSessionRecordsEquivalent(prev, s)) {
+        if (opts.onDuplicateConflict) {
+          opts.onDuplicateConflict({
+            uniqueKey,
+            sessionId: s.sessionId ?? null,
+            reason: 'Conflicting duplicate calendar session payload for same identifier',
+          });
+        } else {
+          console.warn('[VietBacAggregate][DuplicateConflict]', {
+            uniqueKey,
+            sessionId: s.sessionId ?? null,
+            reportDate,
+          });
+        }
+        dedupedMap.set(uniqueKey, choosePreferredDuplicateSession(prev, s));
       }
     }
   }
@@ -193,6 +336,7 @@ export function aggregateCalendarSessions(
   let unreachable = 0;
   let supplementary = 0;
   let unmarkedCount = 0;
+  let hasUnknownUnmarked = false;
 
   let dueSessions = 0;
   let markedSessions = 0;
@@ -202,68 +346,122 @@ export function aggregateCalendarSessions(
 
   for (const s of dedupedMap.values()) {
     const state = String(s.state || '').toLowerCase();
+    const sessionDate = typeof s.date === 'string' ? s.date.slice(0, 10) : reportDate;
+    const isNotTaught = state === 'nottaught' || state === 'not_taught';
 
-    // Do not count moved sessions
+    let includedInAttendanceTotals = false;
+    let includedInMarkingTotals = false;
+    let exclusionReason: string | null = null;
+
     if (state === 'moved') {
-      continue;
-    }
+      exclusionReason = 'state_moved';
+    } else if (isNotTaught) {
+      exclusionReason = 'state_nottaught';
+    } else if (state === 'upcoming') {
+      upcomingSessions += 1;
+      exclusionReason = 'state_upcoming';
+    } else {
+      // Track 1: Attendance turns (C, B, TC, absent) — include marked/partial regardless of due=false or isExtra=true
+      if (state === 'marked' || state === 'partial') {
+        const sPresent = Math.max(0, Number(s.present) || 0);
+        const sMakeup = Math.max(0, Number(s.makeup) || 0);
+        const sAbsent = Math.max(0, Number(s.absent) || 0);
+        const sUnreachable = Math.max(0, Number(s.unreachable) || 0);
+        const sSupplementary = Math.max(0, Number(s.supplementary) || 0);
 
-    // Distinguish sessions that have not yet occurred
-    if (state === 'upcoming' || s.due === false) {
-      if (state === 'upcoming') {
-        upcomingSessions += 1;
-        continue;
+        // Preserve C, B, TC, and absent exactly as returned by server; never subtract absentMadeUp
+        present += sPresent;
+        makeup += sMakeup;
+        absent += sAbsent;
+        unreachable += Math.min(sAbsent, sUnreachable);
+        supplementary += sSupplementary;
+        includedInAttendanceTotals = true;
       }
-      // If due === false and state is not marked/partial/missed, treat as upcoming
-      if (state !== 'marked' && state !== 'partial' && state !== 'missed') {
-        upcomingSessions += 1;
-        continue;
-      }
-    }
 
-    dueSessions += 1;
-
-    const isMarkedOrPartial = state === 'marked' || state === 'partial';
-
-    if (state === 'marked') {
-      markedSessions += 1;
-    } else if (state === 'partial') {
-      partialSessions += 1;
-    } else if (state === 'missed') {
-      missedSessions += 1;
-    }
-
-    if (isMarkedOrPartial) {
-      const sPresent = Math.max(0, Number(s.present) || 0);
-      const sMakeup = Math.max(0, Number(s.makeup) || 0);
-      const sAbsent = Math.max(0, Number(s.absent) || 0);
-      const sUnreachable = Math.max(0, Number(s.unreachable) || 0);
-      const sSupplementary = Math.max(0, Number(s.supplementary) || 0);
-
-      // Preserve C (present), B (makeup), TC (supplementary), and absent as returned by API without type conversion
-      present += sPresent;
-      makeup += sMakeup;
-      absent += sAbsent;
-      unreachable += Math.min(sAbsent, sUnreachable);
-      supplementary += sSupplementary;
-    }
-
-    // Calculate unmarked turns for sessions that have ended/started but are not fully marked.
-    // Note: when recorded is omitted, NEVER include supplementary so TC never offsets unmarked core students.
-    if (state === 'missed' || state === 'partial') {
-      const expected = typeof s.expected === 'number' && s.expected > 0 ? s.expected : null;
-      const recorded =
-        typeof s.recorded === 'number' && s.recorded >= 0
-          ? s.recorded
-          : (Number(s.present) || 0) + (Number(s.absent) || 0) + (Number(s.makeup) || 0);
-
-      if (expected !== null) {
-        const diffUnmarked = Math.max(0, expected - recorded);
-        unmarkedCount += diffUnmarked > 0 ? diffUnmarked : 1;
+      // Track 2: Marking obligations — ONLY when server states due === true
+      if (s.due !== true) {
+        exclusionReason = includedInAttendanceTotals
+          ? 'due_false_attendance_only'
+          : 'due_false';
       } else {
-        // Fallback when expected roster size is null on an un-marked ended session
-        unmarkedCount += 1;
+        includedInMarkingTotals = true;
+        dueSessions += 1;
+
+        if (state === 'marked') {
+          markedSessions += 1;
+        } else if (state === 'partial') {
+          partialSessions += 1;
+        } else if (state === 'missed') {
+          missedSessions += 1;
+        }
+
+        if (state === 'partial' || state === 'missed') {
+          const directUnmarked =
+            typeof s.unmarked === 'number' && Number.isFinite(s.unmarked) && s.unmarked >= 0
+              ? s.unmarked
+              : typeof s.unmarkedCount === 'number' &&
+                Number.isFinite(s.unmarkedCount) &&
+                s.unmarkedCount >= 0
+              ? s.unmarkedCount
+              : null;
+
+          if (directUnmarked !== null) {
+            unmarkedCount += directUnmarked;
+          } else {
+            const expected =
+              typeof s.expected === 'number' && Number.isFinite(s.expected) && s.expected >= 0
+                ? s.expected
+                : null;
+            const recorded =
+              typeof s.recorded === 'number' && Number.isFinite(s.recorded) && s.recorded >= 0
+                ? s.recorded
+                : null;
+
+            if (expected === null) {
+              // Cannot know how many students were expected -> indeterminate, do NOT add 1
+              hasUnknownUnmarked = true;
+            } else if (expected === 0) {
+              // Zero students expected -> zero unmarked
+              unmarkedCount += 0;
+            } else if (recorded !== null) {
+              unmarkedCount += Math.max(0, expected - recorded);
+            } else if (
+              state === 'missed' &&
+              (s.sessionId === null || s.sessionId === undefined) &&
+              (Number(s.present) || 0) === 0 &&
+              (Number(s.absent) || 0) === 0 &&
+              (Number(s.makeup) || 0) === 0
+            ) {
+              // Real server contract for un-started missed sessions: sessionId=null, recorded=null, 0 marked => full expected roster is unmarked
+              unmarkedCount += expected;
+            } else {
+              // Partial session or recorded=null with non-zero counts -> do NOT deduce recorded from present+absent+makeup
+              hasUnknownUnmarked = true;
+            }
+          }
+        }
       }
+    }
+
+    if (opts.onSessionEvaluated) {
+      opts.onSessionEvaluated({
+        sessionId: s.sessionId ?? null,
+        classId: s.classId ?? null,
+        date: sessionDate,
+        shiftId: s.shiftId ?? null,
+        state: String(s.state ?? ''),
+        due: typeof s.due === 'boolean' ? s.due : null,
+        isExtra: typeof s.isExtra === 'boolean' ? s.isExtra : null,
+        expected: typeof s.expected === 'number' ? s.expected : null,
+        recorded: typeof s.recorded === 'number' ? s.recorded : null,
+        present: typeof s.present === 'number' ? s.present : null,
+        makeup: typeof s.makeup === 'number' ? s.makeup : null,
+        supplementary: typeof s.supplementary === 'number' ? s.supplementary : null,
+        absent: typeof s.absent === 'number' ? s.absent : null,
+        includedInAttendanceTotals,
+        includedInMarkingTotals,
+        exclusionReason,
+      });
     }
   }
 
@@ -281,6 +479,7 @@ export function aggregateCalendarSessions(
     unreachable,
     supplementary,
     unmarkedCount,
+    unmarkedStatus: hasUnknownUnmarked ? 'unknown' : 'known',
     totalRecorded,
     dueSessions,
     markedSessions,
@@ -288,7 +487,7 @@ export function aggregateCalendarSessions(
     missedSessions,
     upcomingSessions,
     syncStatus: 'synced',
-    syncedAt: syncedAtISO || new Date().toISOString(),
+    syncedAt: opts.syncedAtISO || new Date().toISOString(),
     calculationVersion: CURRENT_CALCULATION_VERSION,
   };
 }
@@ -336,7 +535,8 @@ export function hasAttendanceChangedSinceSnapshot(
     snapshot.absent !== live.absent ||
     snapshot.excusedAbsent !== live.excusedAbsent ||
     snapshot.unreachable !== live.unreachable ||
-    snapshot.unmarkedCount !== live.unmarkedCount
+    snapshot.unmarkedCount !== live.unmarkedCount ||
+    (snapshot.unmarkedStatus || 'known') !== (live.unmarkedStatus || 'known')
   ) {
     return true;
   }
@@ -361,16 +561,10 @@ export function hasAttendanceChangedSinceSnapshot(
 
 /**
  * Evaluates reconciliation between Group A (actual manager numbers) and Group B (automated software metrics).
- * Rules enforced (Section 6):
+ * Rules enforced:
  * - Never mark as 'Số liệu khớp' simply because total students match when attending or absent counts differ.
- * - Priority of statuses:
- *   1. Unlinked branch -> 'Chưa liên kết cơ sở'
- *   2. Connection error (with no metrics) -> 'Lỗi kết nối'
- *   3. Not updated / no data -> 'Dữ liệu chưa được cập nhật'
- *   4. Actual numbers not entered yet -> 'Dữ liệu chưa được cập nhật'
- *   5. Any discrepancy in attending or absent -> 'Số liệu chênh lệch' (or if matching numbers but unmarkedCount > 0 -> 'Chưa hoàn thành điểm danh')
- *   6. When unmarkedCount > 0 and numbers match or before final check -> 'Chưa hoàn thành điểm danh'
- *   7. When attendingDiff === 0 && absentDiff === 0 && unmarkedCount === 0 -> 'Số liệu khớp'
+ * - Never prioritize savedSnapshot when `preferLatest` is true and liveAttendance is available.
+ * - Never mark as 'Số liệu khớp' when unmarkedCount > 0 OR unmarkedStatus === 'unknown'.
  */
 export function evaluateReconciliation(params: {
   actualAttending: number | null;
@@ -379,6 +573,7 @@ export function evaluateReconciliation(params: {
   liveAttendance?: AttendanceDailyRecord | null;
   savedSnapshot?: AttendanceSnapshot | null;
   connectionError?: boolean;
+  preferLatest?: boolean;
 }): ReconciliationEvaluation {
   const {
     actualAttending,
@@ -387,6 +582,7 @@ export function evaluateReconciliation(params: {
     liveAttendance,
     savedSnapshot,
     connectionError,
+    preferLatest = false,
   } = params;
 
   const isLinked = Boolean(
@@ -395,10 +591,10 @@ export function evaluateReconciliation(params: {
       liveAttendance?.attendanceBranchId
   );
 
-  // Use savedSnapshot for historical submitted reports unless we're actively editing with fresh live metrics;
-  // also detect divergence between snapshot and live
   const snapshotDiverged = hasAttendanceChangedSinceSnapshot(savedSnapshot, liveAttendance);
-  const effectiveMetrics: AttendanceSnapshot | null = savedSnapshot || liveAttendance || null;
+  const effectiveMetrics: AttendanceSnapshot | null = preferLatest
+    ? liveAttendance || savedSnapshot || null
+    : savedSnapshot || liveAttendance || null;
 
   if (!isLinked && !effectiveMetrics) {
     return {
@@ -462,15 +658,20 @@ export function evaluateReconciliation(params: {
     ? actualAttending! + actualAbsent! - effectiveMetrics.totalRecorded
     : null;
 
-  // Important: Check both attendingDiff and absentDiff independently!
-  // Even if totalDiff === 0, if attendingDiff !== 0 or absentDiff !== 0, it is a mismatch.
   const hasDiscrepancy =
     hasActualInput && (attendingDiff !== 0 || absentDiff !== 0);
 
-  if (effectiveMetrics.unmarkedCount > 0 && !hasDiscrepancy) {
+  const hasIncompleteMarking =
+    effectiveMetrics.unmarkedCount > 0 || effectiveMetrics.unmarkedStatus === 'unknown';
+  const incompleteLabel =
+    effectiveMetrics.unmarkedStatus === 'unknown' && effectiveMetrics.unmarkedCount === 0
+      ? 'Chưa xác định số chưa ĐD'
+      : 'Chưa hoàn thành điểm danh';
+
+  if (hasIncompleteMarking && !hasDiscrepancy) {
     return {
       status: 'incomplete_attendance',
-      statusLabel: 'Chưa hoàn thành điểm danh',
+      statusLabel: incompleteLabel,
       hasSoftwareMetrics: true,
       attendingDiff,
       absentDiff,
@@ -484,11 +685,8 @@ export function evaluateReconciliation(params: {
 
   if (!hasActualInput) {
     return {
-      status: effectiveMetrics.unmarkedCount > 0 ? 'incomplete_attendance' : 'not_updated',
-      statusLabel:
-        effectiveMetrics.unmarkedCount > 0
-          ? 'Chưa hoàn thành điểm danh'
-          : 'Dữ liệu chưa được cập nhật',
+      status: hasIncompleteMarking ? 'incomplete_attendance' : 'not_updated',
+      statusLabel: hasIncompleteMarking ? incompleteLabel : 'Dữ liệu chưa được cập nhật',
       hasSoftwareMetrics: true,
       attendingDiff: null,
       absentDiff: null,
@@ -515,10 +713,10 @@ export function evaluateReconciliation(params: {
     };
   }
 
-  if (effectiveMetrics.unmarkedCount > 0) {
+  if (hasIncompleteMarking) {
     return {
       status: 'incomplete_attendance',
-      statusLabel: 'Chưa hoàn thành điểm danh',
+      statusLabel: incompleteLabel,
       hasSoftwareMetrics: true,
       attendingDiff,
       absentDiff,
@@ -801,13 +999,41 @@ export function getSoftwareRecordedCountOrNull(
 
 export function getSoftwareStudentCount(
   report: Pick<DailyReport, 'attendingCount' | 'absentCount' | 'softwareStudentCount' | 'attendanceSnapshot'>
-): number {
-  if (report.attendanceSnapshot && typeof report.attendanceSnapshot.totalRecorded === 'number') {
-    return report.attendanceSnapshot.totalRecorded;
+): number | null {
+  return getAvailableSoftwareStudentCount(report);
+}
+
+export function toCleanSnapshot(
+  src: AttendanceSnapshot | AttendanceDailyRecord
+): AttendanceSnapshot {
+  const snap: AttendanceSnapshot = {
+    attendanceBranchId: String(src.attendanceBranchId),
+    present: Math.max(0, Math.round(src.present)),
+    makeup: Math.max(0, Math.round(src.makeup)),
+    totalAttending: Math.max(0, Math.round(src.totalAttending)),
+    absent: Math.max(0, Math.round(src.absent)),
+    excusedAbsent: Math.max(0, Math.round(src.excusedAbsent)),
+    unreachable: Math.max(0, Math.round(src.unreachable)),
+    supplementary: Math.max(0, Math.round(src.supplementary)),
+    unmarkedCount: Math.max(0, Math.round(src.unmarkedCount)),
+    unmarkedStatus: src.unmarkedStatus === 'unknown' ? 'unknown' : 'known',
+    totalRecorded: Math.max(0, Math.round(src.totalRecorded)),
+    dueSessions: Math.max(0, Math.round(src.dueSessions)),
+    markedSessions: Math.max(0, Math.round(src.markedSessions)),
+    partialSessions: Math.max(0, Math.round(src.partialSessions)),
+    missedSessions: Math.max(0, Math.round(src.missedSessions)),
+    upcomingSessions: Math.max(0, Math.round(src.upcomingSessions)),
+    syncStatus: String(src.syncStatus || 'synced').slice(0, 30),
+    syncedAt: String(src.syncedAt || new Date().toISOString()).slice(0, 40),
+    calculationVersion:
+      typeof src.calculationVersion === 'number'
+        ? src.calculationVersion
+        : CURRENT_CALCULATION_VERSION,
+  };
+  if (src.signature && src.signature.length >= 16) {
+    snap.signature = src.signature.slice(0, 128);
   }
-  return typeof report.softwareStudentCount === 'number'
-    ? report.softwareStudentCount
-    : report.attendingCount + report.absentCount;
+  return snap;
 }
 
 export function formatNumberVN(num: number): string {

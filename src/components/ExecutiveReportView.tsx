@@ -58,9 +58,20 @@ interface BranchReconciliationRow {
   liveRecord: AttendanceDailyRecord | null;
   snapshot: AttendanceSnapshot | null;
   effectiveSoftware: AttendanceSnapshot | null;
+  metricsSource: 'live' | 'stale_cache' | 'snapshot' | 'none';
   legacySoftwareTotal: number | null;
   evaluation: ReconciliationEvaluation;
   snapshotDiverged: boolean;
+}
+
+function formatUnmarkedDisplay(
+  count: number,
+  status?: 'known' | 'unknown'
+): string {
+  if (status === 'unknown') {
+    return count > 0 ? `${formatNumberVN(count)}+ (Chưa XĐ)` : 'Chưa XĐ';
+  }
+  return formatNumberVN(count);
 }
 
 export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
@@ -78,7 +89,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const [copied, setCopied] = useState(false);
   const [isSeeding, setIsSeeding] = useState(false);
   const [filterMode, setFilterMode] = useState<ExecutiveFilterMode>('all');
-  const [viewSnapshotMode, setViewSnapshotMode] = useState<'snapshot' | 'latest'>('snapshot');
+  const [viewSnapshotMode, setViewSnapshotMode] = useState<'snapshot' | 'latest'>('latest');
 
   const activeBranches = [...branches]
     .filter((b) => b.isActive)
@@ -101,24 +112,46 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   // Build comprehensive reconciliation row per active branch (even if unsubmitted!)
   const allRows: BranchReconciliationRow[] = activeBranches.map((branch) => {
     const report = reportsForDate.find((r) => r.branchCode === branch.branchCode) || null;
-    const liveRecord = attendanceByBranch[branch.branchCode] || null;
+    const rawLiveRecord = attendanceByBranch[branch.branchCode] || null;
+    const liveRecord =
+      rawLiveRecord &&
+      rawLiveRecord.reportDate === selectedDate &&
+      (!branch.attendanceBranchId ||
+        rawLiveRecord.attendanceBranchId === branch.attendanceBranchId.trim())
+        ? rawLiveRecord
+        : null;
     const snapshot = report?.attendanceSnapshot || null;
     const snapshotDiverged = hasAttendanceChangedSinceSnapshot(snapshot, liveRecord);
-
-    // Choose whether to display snapshot at submission time or latest live metrics when viewing
-    const chosenMetrics: AttendanceSnapshot | null =
-      viewSnapshotMode === 'latest' && liveRecord
-        ? liveRecord
-        : snapshot || liveRecord || null;
+    const preferLatest = viewSnapshotMode === 'latest';
 
     const evaluation = evaluateReconciliation({
       actualAttending: report ? report.attendingCount : null,
       actualAbsent: report ? report.absentCount : null,
       branch,
       liveAttendance: liveRecord,
-      savedSnapshot: viewSnapshotMode === 'latest' && liveRecord ? null : snapshot,
-      connectionError: Boolean(liveRecord?.syncStatus === 'error' && !chosenMetrics),
+      savedSnapshot: snapshot,
+      connectionError: Boolean(
+        liveRecord?.syncStatus === 'error' &&
+          !(preferLatest ? liveRecord || snapshot : snapshot || liveRecord)
+      ),
+      preferLatest,
     });
+
+    const chosenMetrics: AttendanceSnapshot | null = evaluation.effectiveMetrics;
+
+    let metricsSource: BranchReconciliationRow['metricsSource'] = 'none';
+    if (chosenMetrics) {
+      if (chosenMetrics === liveRecord) {
+        metricsSource =
+          liveRecord.isStale ||
+          liveRecord.dataSource === 'stale_cache' ||
+          liveRecord.syncStatus === 'stale'
+            ? 'stale_cache'
+            : 'live';
+      } else {
+        metricsSource = 'snapshot';
+      }
+    }
 
     const legacySoftwareTotal =
       !chosenMetrics && report && typeof report.softwareStudentCount === 'number'
@@ -131,6 +164,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       liveRecord,
       snapshot,
       effectiveSoftware: chosenMetrics,
+      metricsSource,
       legacySoftwareTotal,
       evaluation,
       snapshotDiverged,
@@ -154,7 +188,11 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       return false;
     }
     if (filterMode === 'incomplete_attendance') {
-      return Boolean(row.effectiveSoftware && row.effectiveSoftware.unmarkedCount > 0);
+      return Boolean(
+        row.effectiveSoftware &&
+          (row.effectiveSoftware.unmarkedCount > 0 ||
+            row.effectiveSoftware.unmarkedStatus === 'unknown')
+      );
     }
     if (filterMode === 'sync_error') {
       return (
@@ -176,7 +214,9 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         r.legacySoftwareTotal !== getActualTotalStudents(r.report))
   ).length;
   const countIncomplete = allRows.filter(
-    (r) => r.effectiveSoftware && r.effectiveSoftware.unmarkedCount > 0
+    (r) =>
+      r.effectiveSoftware &&
+      (r.effectiveSoftware.unmarkedCount > 0 || r.effectiveSoftware.unmarkedStatus === 'unknown')
   ).length;
   const countUnsubmitted = allRows.filter((r) => !r.report).length;
   const countSyncError = allRows.filter(
@@ -187,6 +227,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       r.liveRecord?.syncStatus === 'error'
   ).length;
   const anyDivergedRow = allRows.some((r) => r.snapshotDiverged);
+  const anySnapshotRow = allRows.some((r) => Boolean(r.snapshot));
 
   // System-wide totals across all rows
   const totalReportsCount = orderedSubmittedReports.length;
@@ -204,6 +245,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   let sumSwAttending = 0;
   let sumSwAbsent = 0;
   let sumSwUnmarked = 0;
+  let hasAnyUnknownUnmarked = false;
   let hasAnyRichSoftwareMetrics = false;
   let hasAnyLegacySoftwareTotal = false;
 
@@ -216,6 +258,9 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       sumSwAttending += row.effectiveSoftware.totalAttending;
       sumSwAbsent += row.effectiveSoftware.absent;
       sumSwUnmarked += row.effectiveSoftware.unmarkedCount;
+      if (row.effectiveSoftware.unmarkedStatus === 'unknown') {
+        hasAnyUnknownUnmarked = true;
+      }
     } else if (row.legacySoftwareTotal !== null) {
       hasAnyLegacySoftwareTotal = true;
     }
@@ -310,8 +355,9 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           sumSwMakeup
         )}, Học tăng cường TC: ${formatNumberVN(sumSwSupplementary)}, Tổng đi học C+B+TC: ${formatNumberVN(
           sumSwAttending
-        )}, Nghỉ PM: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatNumberVN(
-          sumSwUnmarked
+        )}, Nghỉ PM: ${formatNumberVN(sumSwAbsent)}, Chưa điểm danh: ${formatUnmarkedDisplay(
+          sumSwUnmarked,
+          hasAnyUnknownUnmarked ? 'unknown' : 'known'
         )})`
       : '';
 
@@ -368,10 +414,20 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             row.effectiveSoftware.absent
           )} (lệch ${absDiff})`,
         });
-        if (row.effectiveSoftware.unmarkedCount > 0) {
+        if (
+          row.effectiveSoftware.unmarkedCount > 0 ||
+          row.effectiveSoftware.unmarkedStatus === 'unknown'
+        ) {
           items.push({
             label: 'Chưa điểm danh',
-            value: `${formatNumberVN(row.effectiveSoftware.unmarkedCount)} lượt`,
+            value:
+              row.effectiveSoftware.unmarkedStatus === 'unknown' &&
+              row.effectiveSoftware.unmarkedCount === 0
+                ? 'Chưa xác định (thiếu dữ liệu expected/recorded)'
+                : `${formatUnmarkedDisplay(
+                    row.effectiveSoftware.unmarkedCount,
+                    row.effectiveSoftware.unmarkedStatus
+                  )} lượt`,
           });
         }
         items.push({
@@ -418,7 +474,8 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     const incompleteRows = allRows.filter(
       (r) =>
         r.effectiveSoftware &&
-        r.effectiveSoftware.unmarkedCount > 0 &&
+        (r.effectiveSoftware.unmarkedCount > 0 ||
+          r.effectiveSoftware.unmarkedStatus === 'unknown') &&
         !discrepancyRows.some((d) => d.branch.branchCode === r.branch.branchCode)
     );
 
@@ -433,7 +490,14 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       items: [
         {
           label: 'Chưa điểm danh',
-          value: `Còn ${formatNumberVN(row.effectiveSoftware!.unmarkedCount)} lượt chưa điểm danh trên phần mềm.`,
+          value:
+            row.effectiveSoftware!.unmarkedStatus === 'unknown' &&
+            row.effectiveSoftware!.unmarkedCount === 0
+              ? 'Chưa xác định được đầy đủ số lượt chưa điểm danh trên phần mềm (thiếu dữ liệu expected/recorded từ hệ thống).'
+              : `Còn ${formatUnmarkedDisplay(
+                  row.effectiveSoftware!.unmarkedCount,
+                  row.effectiveSoftware!.unmarkedStatus
+                )} lượt chưa điểm danh trên phần mềm.`,
         },
       ],
     }));
@@ -698,7 +762,10 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
               sumSwMakeup
             )}, Tăng cường TC: ${formatNumberVN(sumSwSupplementary)}, Nghỉ PM: ${formatNumberVN(
               sumSwAbsent
-            )}, Chưa ĐD: ${formatNumberVN(sumSwUnmarked)}`
+            )}, Chưa ĐD: ${formatUnmarkedDisplay(
+              sumSwUnmarked,
+              hasAnyUnknownUnmarked ? 'unknown' : 'known'
+            )}`
           : ''
       }).`,
       '',
@@ -717,7 +784,9 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           ? formatNumberVN(row.legacySoftwareTotal)
           : '—';
         const absSwStr = sw ? formatNumberVN(sw.absent) : '—';
-        const unmarkedStr = sw ? formatNumberVN(sw.unmarkedCount) : '—';
+        const unmarkedStr = sw
+          ? formatUnmarkedDisplay(sw.unmarkedCount, sw.unmarkedStatus)
+          : '—';
         const attDiffStr = formatSignedDiffVN(row.evaluation.attendingDiff);
         const absDiffStr = formatSignedDiffVN(row.evaluation.absentDiff);
         const reasonStr =
@@ -783,7 +852,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
         sw ? String(sw.supplementary) : '',
         sw ? String(sw.totalAttending) : row.legacySoftwareTotal !== null ? String(row.legacySoftwareTotal) : '',
         sw ? String(sw.absent) : '',
-        sw ? String(sw.unmarkedCount) : '',
+        sw ? formatUnmarkedDisplay(sw.unmarkedCount, sw.unmarkedStatus) : '',
         row.evaluation.attendingDiff !== null ? String(row.evaluation.attendingDiff) : '',
         row.evaluation.absentDiff !== null ? String(row.evaluation.absentDiff) : '',
         `"${reason.replace(/"/g, '""')}"`,
@@ -829,9 +898,14 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       );
     }
     if (st === 'incomplete_attendance') {
+      const label =
+        row.effectiveSoftware?.unmarkedStatus === 'unknown' &&
+        row.effectiveSoftware.unmarkedCount === 0
+          ? 'Chưa XĐ số chưa ĐD'
+          : 'Chưa hoàn thành ĐD';
       return (
         <span className="inline-block text-[11px] font-sans font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 whitespace-nowrap">
-          Chưa hoàn thành ĐD
+          {label}
         </span>
       );
     }
@@ -1021,29 +1095,29 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             </button>
           </div>
 
-          {anyDivergedRow && (
-            <div className="inline-flex items-center gap-1 p-1 bg-amber-100/80 border border-amber-300 rounded-lg text-xs">
-              <button
-                type="button"
-                onClick={() => setViewSnapshotMode('snapshot')}
-                className={`px-2 py-1 rounded font-medium cursor-pointer ${
-                  viewSnapshotMode === 'snapshot'
-                    ? 'bg-white text-amber-950 shadow-2xs'
-                    : 'text-amber-900'
-                }`}
-              >
-                Số liệu lúc gửi phiếu
-              </button>
+          {(anyDivergedRow || anySnapshotRow) && (
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-lg text-xs">
               <button
                 type="button"
                 onClick={() => setViewSnapshotMode('latest')}
                 className={`px-2 py-1 rounded font-medium cursor-pointer ${
                   viewSnapshotMode === 'latest'
                     ? 'bg-white text-blue-950 shadow-2xs'
-                    : 'text-amber-900'
+                    : 'text-slate-700'
                 }`}
               >
                 Số liệu PM mới nhất
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewSnapshotMode('snapshot')}
+                className={`px-2 py-1 rounded font-medium cursor-pointer ${
+                  viewSnapshotMode === 'snapshot'
+                    ? 'bg-white text-amber-950 shadow-2xs'
+                    : 'text-slate-700'
+                }`}
+              >
+                Số liệu lúc gửi phiếu
               </button>
             </div>
           )}
@@ -1162,7 +1236,12 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             <div className="border border-slate-900 p-2.5 text-center">
               <div className="text-[11px] font-bold text-slate-700">CHƯA ĐIỂM DANH</div>
               <div className="font-mono font-bold text-base text-slate-950 mt-0.5">
-                {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '—'}
+                {hasAnyRichSoftwareMetrics
+                  ? formatUnmarkedDisplay(
+                      sumSwUnmarked,
+                      hasAnyUnknownUnmarked ? 'unknown' : 'known'
+                    )
+                  : '—'}
               </div>
             </div>
           </div>
@@ -1222,7 +1301,12 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
                   </td>
                   <td className="border border-slate-900 px-3 py-2.5 text-center font-mono font-bold text-base">
-                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '—'}
+                    {hasAnyRichSoftwareMetrics
+                      ? formatUnmarkedDisplay(
+                          sumSwUnmarked,
+                          hasAnyUnknownUnmarked ? 'unknown' : 'known'
+                        )
+                      : '—'}
                   </td>
                 </tr>
               </tbody>
@@ -1311,8 +1395,20 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                             </div>
                             <div className="font-mono">
                               Nghỉ: <strong>{formatNumberVN(sw.absent)}</strong> · Chưa ĐD:{' '}
-                              <strong>{formatNumberVN(sw.unmarkedCount)}</strong>
+                              <strong>
+                                {formatUnmarkedDisplay(sw.unmarkedCount, sw.unmarkedStatus)}
+                              </strong>
                             </div>
+                            {row.metricsSource === 'stale_cache' && (
+                              <div className="text-[10px] text-amber-800 mt-0.5">
+                                Nguồn: Cache cũ (lỗi kết nối)
+                              </div>
+                            )}
+                            {viewSnapshotMode === 'latest' && row.metricsSource === 'snapshot' && (
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                Nguồn: Bản chụp lúc gửi (chưa có API mới)
+                              </div>
+                            )}
                           </>
                         ) : row.legacySoftwareTotal !== null ? (
                           <div className="font-mono">
@@ -1546,11 +1642,13 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                         {/* 9. Chưa điểm danh */}
                         <td
                           className={`border border-slate-900 px-1.5 py-2 text-center font-mono align-middle bg-blue-50/20 ${
-                            sw && sw.unmarkedCount > 0 ? 'text-red-800 font-bold' : ''
+                            sw && (sw.unmarkedCount > 0 || sw.unmarkedStatus === 'unknown')
+                              ? 'text-red-800 font-bold'
+                              : ''
                           }`}
                         >
                           {sw ? (
-                            formatNumberVN(sw.unmarkedCount)
+                            formatUnmarkedDisplay(sw.unmarkedCount, sw.unmarkedStatus)
                           ) : (
                             <span className="text-slate-400 font-sans text-xs">—</span>
                           )}
@@ -1620,6 +1718,16 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                         {/* 13. Trạng thái đồng bộ */}
                         <td className="border border-slate-900 px-1.5 py-2 text-center align-middle">
                           {renderSyncBadge(row)}
+                          {row.metricsSource === 'stale_cache' && (
+                            <div className="no-print text-[10px] font-sans text-amber-800 mt-0.5">
+                              Cache cũ (lỗi kết nối)
+                            </div>
+                          )}
+                          {viewSnapshotMode === 'latest' && row.metricsSource === 'snapshot' && (
+                            <div className="no-print text-[10px] font-sans text-slate-500 mt-0.5">
+                              Bản chụp lúc gửi
+                            </div>
+                          )}
                           {sw?.syncedAt && (
                             <div className="no-print text-[10px] font-mono text-slate-500 mt-0.5">
                               {formatDateTimeVN(sw.syncedAt).split(' ')[0]}
@@ -1681,7 +1789,12 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwAbsent) : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
-                    {hasAnyRichSoftwareMetrics ? formatNumberVN(sumSwUnmarked) : '—'}
+                    {hasAnyRichSoftwareMetrics
+                      ? formatUnmarkedDisplay(
+                          sumSwUnmarked,
+                          hasAnyUnknownUnmarked ? 'unknown' : 'known'
+                        )
+                      : '—'}
                   </td>
                   <td className="border border-slate-900 px-1.5 py-2 text-center font-mono">
                     {totalAttendingDiff !== null

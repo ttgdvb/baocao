@@ -289,6 +289,8 @@ export function createApiApp() {
     for (const r of syncResults) {
       if (r.record) {
         recordsByBranch[r.branchCode] = r.record;
+      } else if (r.branchCode) {
+        delete recordsByBranch[r.branchCode];
       }
     }
 

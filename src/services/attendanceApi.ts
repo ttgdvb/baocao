@@ -111,12 +111,14 @@ export function logoutAdminIntegration(): void {
 }
 
 export async function fetchDailyAttendanceCached(
-  reportDate: string
+  reportDate: string,
+  signal?: AbortSignal
 ): Promise<Omit<SyncAttendanceResponse, 'results'>> {
   const headers = await getAuthHeaders();
   const res = await fetch(`/api/attendance/daily?date=${encodeURIComponent(reportDate)}`, {
     method: 'GET',
     headers,
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Không thể tải dữ liệu điểm danh (HTTP ${res.status})`);
@@ -135,11 +137,13 @@ export async function syncAttendanceForBranches(params: {
   >[];
   forceRefresh?: boolean;
   requireBranchAuth?: boolean;
+  signal?: AbortSignal;
 }): Promise<SyncAttendanceResponse> {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/attendance/sync', {
     method: 'POST',
     headers,
+    signal: params.signal,
     body: JSON.stringify({
       reportDate: params.reportDate,
       branches: params.branches.map((b) => ({

@@ -8,8 +8,17 @@ import {
   IntegrationConfigStatus,
   RawCalendarSession,
   RemoteBranchItem,
+  SessionEvaluationLog,
   aggregateCalendarSessions,
 } from '../src/types';
+
+function getVietnamTodayISO(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
 
 const LOCAL_DATA_DIR = path.resolve(process.cwd(), '.data');
 const TMP_DATA_DIR = path.join('/tmp', 'vietbac-baocao-data');
@@ -93,13 +102,21 @@ export class VietBacConnectorService {
   private loginRateLimitedUntil: number = 0;
   private credentialsRejected: boolean = false;
   private persistToDisk: boolean = true;
+  private syncSeq: number = 0;
+  private committedSyncSeq: Map<string, number> = new Map();
 
   // Optional custom fetch injection for unit/integration tests
   private customFetch: typeof fetch;
+  private enableStructuredLogs: boolean = true;
 
-  constructor(options?: { customFetch?: typeof fetch; skipDiskLoad?: boolean }) {
+  constructor(options?: {
+    customFetch?: typeof fetch;
+    skipDiskLoad?: boolean;
+    enableStructuredLogs?: boolean;
+  }) {
     this.customFetch = options?.customFetch || globalThis.fetch.bind(globalThis);
     this.persistToDisk = !options?.skipDiskLoad;
+    this.enableStructuredLogs = options?.enableStructuredLogs ?? true;
 
     const defaultUsername = this.persistToDisk
       ? process.env.VIETBAC_API_USERNAME || 'admin'
@@ -174,11 +191,21 @@ export class VietBacConnectorService {
         const rawRecords = JSON.parse(fs.readFileSync(attendanceFile, 'utf8'));
         let evictedLegacyCache = false;
         if (rawRecords && typeof rawRecords === 'object') {
-          for (const [key, val] of Object.entries(rawRecords)) {
+          for (const val of Object.values(rawRecords)) {
             if (val && typeof val === 'object') {
               const rec = val as AttendanceDailyRecord;
-              if (rec.calculationVersion === CURRENT_CALCULATION_VERSION) {
-                this.attendanceCache.set(key, rec);
+              if (
+                rec.calculationVersion === CURRENT_CALCULATION_VERSION &&
+                rec.reportDate &&
+                rec.branchCode &&
+                rec.attendanceBranchId
+              ) {
+                const cacheKey = this.buildCacheKey(
+                  rec.reportDate,
+                  rec.branchCode,
+                  rec.attendanceBranchId
+                );
+                this.attendanceCache.set(cacheKey, rec);
               } else {
                 evictedLegacyCache = true;
               }
@@ -391,6 +418,19 @@ export class VietBacConnectorService {
     };
   }
 
+  private buildCacheKey(
+    reportDate: string,
+    branchCode: string,
+    attendanceBranchId: string
+  ): string {
+    return `${reportDate}_${branchCode}_${attendanceBranchId.trim()}`;
+  }
+
+  private logStructured(tag: string, data: Record<string, unknown>): void {
+    if (!this.enableStructuredLogs) return;
+    console.info(`[VietBacSync][${tag}] ${JSON.stringify(data)}`);
+  }
+
   private signSnapshot(snap: Omit<AttendanceSnapshot, 'signature'>): string {
     const payload = [
       snap.calculationVersion ?? CURRENT_CALCULATION_VERSION,
@@ -403,6 +443,7 @@ export class VietBacConnectorService {
       snap.unreachable,
       snap.supplementary,
       snap.unmarkedCount,
+      snap.unmarkedStatus ?? 'known',
       snap.totalRecorded,
       snap.dueSessions,
       snap.markedSessions,
@@ -606,11 +647,7 @@ export class VietBacConnectorService {
     this.saveConfigToDisk();
   }
 
-  /**
-   * Executes an authenticated GET/POST request against the Viet Bac API.
-   * Automatically logs in if no session cookies exist, and automatically re-logs in once on HTTP 401.
-   */
-  public async requestApi<T = any>(
+  public async requestApiWithMeta<T = any>(
     endpointPath: string,
     options?: {
       method?: string;
@@ -619,7 +656,7 @@ export class VietBacConnectorService {
       isManualAction?: boolean;
     },
     allowRetry401 = true
-  ): Promise<T> {
+  ): Promise<{ data: T; httpStatus: number }> {
     if (this.cookieJar.size === 0) {
       await this.login(Boolean(options?.isManualAction));
     }
@@ -633,7 +670,7 @@ export class VietBacConnectorService {
       extraHeaders['Content-Type'] = 'application/json';
     }
 
-    let res: Response;
+    let res: globalThis.Response;
     try {
       res = await this.customFetch(url, {
         method: options?.method || 'GET',
@@ -654,14 +691,17 @@ export class VietBacConnectorService {
       this.cookieJar.clear();
       this.saveConfigToDisk();
       await this.login(Boolean(options?.isManualAction));
-      return this.requestApi<T>(endpointPath, options, false);
+      return this.requestApiWithMeta<T>(endpointPath, options, false);
     }
 
     let payload: any = null;
+    let parseFailed = false;
     try {
-      payload = await res.json();
+      const rawText = await res.text();
+      payload = rawText ? JSON.parse(rawText) : null;
     } catch {
       payload = null;
+      parseFailed = true;
     }
 
     if (!res.ok) {
@@ -670,10 +710,46 @@ export class VietBacConnectorService {
         payload?.message ||
         `Lỗi máy chủ API (${endpointPath} trả về HTTP ${res.status})`;
       this.recordFailure(errMsg);
-      throw new Error(errMsg);
+      const err = new Error(errMsg) as Error & { httpStatus?: number };
+      err.httpStatus = res.status;
+      throw err;
     }
 
-    return (payload?.data !== undefined ? payload.data : payload) as T;
+    if (parseFailed || payload === null) {
+      const errMsg = `Phản hồi từ máy chủ API (${endpointPath}) không phải JSON hợp lệ (HTTP ${res.status}).`;
+      this.recordFailure(errMsg);
+      const err = new Error(errMsg) as Error & { httpStatus?: number };
+      err.httpStatus = res.status;
+      throw err;
+    }
+
+    const unwrapped =
+      payload && typeof payload === 'object' && 'data' in payload && payload.data !== undefined
+        ? payload.data
+        : payload;
+
+    return {
+      data: unwrapped as T,
+      httpStatus: res.status,
+    };
+  }
+
+  /**
+   * Executes an authenticated GET/POST request against the Viet Bac API.
+   * Automatically logs in if no session cookies exist, and automatically re-logs in once on HTTP 401.
+   */
+  public async requestApi<T = any>(
+    endpointPath: string,
+    options?: {
+      method?: string;
+      branchId?: string;
+      body?: any;
+      isManualAction?: boolean;
+    },
+    allowRetry401 = true
+  ): Promise<T> {
+    const res = await this.requestApiWithMeta<T>(endpointPath, options, allowRetry401);
+    return res.data;
   }
 
   /**
@@ -769,22 +845,86 @@ export class VietBacConnectorService {
 
   /**
    * Returns cached attendance records for a specific reportDate across all branches.
+   * Only returns records matching CURRENT_CALCULATION_VERSION, preferring the most recently synced entry per branch.
    */
   public getCachedRecordsForDate(reportDate: string): Record<string, AttendanceDailyRecord> {
     const result: Record<string, AttendanceDailyRecord> = {};
     for (const record of this.attendanceCache.values()) {
-      if (record.reportDate === reportDate) {
-        result[record.branchCode] = record;
+      if (
+        record.reportDate === reportDate &&
+        record.calculationVersion === CURRENT_CALCULATION_VERSION
+      ) {
+        const prev = result[record.branchCode];
+        if (!prev || Date.parse(record.syncedAt) >= Date.parse(prev.syncedAt)) {
+          result[record.branchCode] = record;
+        }
       }
     }
     return result;
   }
 
   /**
-   * Returns a single cached record for (reportDate, branchCode) if present.
+   * Returns a single cached record for (reportDate, branchCode[, attendanceBranchId]) if present and current version.
    */
-  public getCachedRecord(reportDate: string, branchCode: string): AttendanceDailyRecord | null {
-    return this.attendanceCache.get(`${reportDate}_${branchCode}`) || null;
+  public getCachedRecord(
+    reportDate: string,
+    branchCode: string,
+    attendanceBranchId?: string
+  ): AttendanceDailyRecord | null {
+    if (attendanceBranchId && attendanceBranchId.trim()) {
+      const exact = this.attendanceCache.get(
+        this.buildCacheKey(reportDate, branchCode, attendanceBranchId)
+      );
+      if (
+        exact &&
+        exact.reportDate === reportDate &&
+        exact.branchCode === branchCode &&
+        exact.attendanceBranchId === attendanceBranchId.trim() &&
+        exact.calculationVersion === CURRENT_CALCULATION_VERSION
+      ) {
+        return exact;
+      }
+      return null;
+    }
+
+    let latestMatch: AttendanceDailyRecord | null = null;
+    for (const rec of this.attendanceCache.values()) {
+      if (
+        rec.reportDate === reportDate &&
+        rec.branchCode === branchCode &&
+        rec.calculationVersion === CURRENT_CALCULATION_VERSION
+      ) {
+        if (!latestMatch || Date.parse(rec.syncedAt) >= Date.parse(latestMatch.syncedAt)) {
+          latestMatch = rec;
+        }
+      }
+    }
+    return latestMatch;
+  }
+
+  /**
+   * Validates the `/api/class-sessions/calendar` response contract:
+   * Must be a plain object containing both `sessions` array and `classes` array.
+   */
+  private validateCalendarPayload(data: unknown, endpoint: string): {
+    classes: unknown[];
+    sessions: RawCalendarSession[];
+  } {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error(
+        `Dữ liệu API ${endpoint} sai cấu trúc hợp đồng (payload phải là object chứa classes và sessions).`
+      );
+    }
+    const obj = data as Record<string, unknown>;
+    if (!Array.isArray(obj.sessions) || !Array.isArray(obj.classes)) {
+      throw new Error(
+        `Dữ liệu API ${endpoint} sai cấu trúc hợp đồng (thiếu mảng classes hoặc sessions hợp lệ).`
+      );
+    }
+    return {
+      classes: obj.classes,
+      sessions: obj.sessions as RawCalendarSession[],
+    };
   }
 
   /**
@@ -807,7 +947,6 @@ export class VietBacConnectorService {
       forceRefresh = false,
     } = params;
 
-    const recordId = `${reportDate}_${branchCode}`;
     const trimmedBranchId = attendanceBranchId?.trim();
 
     if (!trimmedBranchId) {
@@ -819,13 +958,20 @@ export class VietBacConnectorService {
       };
     }
 
-    const rawCached = this.attendanceCache.get(recordId) || null;
+    const cacheKey = this.buildCacheKey(reportDate, branchCode, trimmedBranchId);
+    const recordId = `${reportDate}_${branchCode}`;
+
+    const rawCached = this.attendanceCache.get(cacheKey) || null;
     const existingCached =
-      rawCached && rawCached.calculationVersion === CURRENT_CALCULATION_VERSION
+      rawCached &&
+      rawCached.reportDate === reportDate &&
+      rawCached.branchCode === branchCode &&
+      rawCached.attendanceBranchId === trimmedBranchId &&
+      rawCached.calculationVersion === CURRENT_CALCULATION_VERSION
         ? rawCached
         : null;
     if (rawCached && !existingCached) {
-      this.attendanceCache.delete(recordId);
+      this.attendanceCache.delete(cacheKey);
     }
 
     if (!this.config.username || !this.config.password) {
@@ -834,6 +980,7 @@ export class VietBacConnectorService {
           ...existingCached,
           isStale: true,
           syncStatus: 'stale',
+          dataSource: 'stale_cache',
           errorMessage: 'Chưa cấu hình tài khoản kết nối API trên máy chủ.',
         };
         return {
@@ -851,53 +998,102 @@ export class VietBacConnectorService {
       };
     }
 
-    // Check freshness in cache if not forcing refresh
+    // Check freshness in cache ONLY if not forcing refresh
     if (
       !forceRefresh &&
       existingCached &&
-      existingCached.attendanceBranchId === trimmedBranchId &&
       existingCached.syncStatus === 'synced' &&
       !existingCached.isStale
     ) {
       const syncedTime = new Date(existingCached.syncedAt).getTime();
       const ttlMs = Math.min(this.config.syncIntervalSec, 60) * 1000;
       if (!isNaN(syncedTime) && Date.now() - syncedTime < ttlMs) {
+        const cacheHitRecord: AttendanceDailyRecord = {
+          ...existingCached,
+          dataSource: 'cache',
+        };
+        this.logStructured('Request', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          endpoint: `/api/class-sessions/calendar?from=${reportDate}&to=${reportDate}`,
+          httpStatus: 200,
+          fetchedAt: existingCached.syncedAt,
+          sessionCount:
+            existingCached.dueSessions + existingCached.upcomingSessions,
+          calculationVersion: CURRENT_CALCULATION_VERSION,
+          dataSource: 'cache',
+        });
         return {
           branchCode,
           status: 'synced',
-          record: existingCached,
+          record: cacheHitRecord,
         };
       }
     }
 
-    const inFlightKey = `${recordId}_${trimmedBranchId}`;
+    const inFlightKey = `${cacheKey}:${forceRefresh ? 'force' : 'ttl'}`;
     if (this.inFlightSyncs.has(inFlightKey)) {
       return this.inFlightSyncs.get(inFlightKey)!;
     }
 
-    const syncTask = (async (): Promise<SyncBranchResult> => {
-      try {
-        const endpoint = `/api/class-sessions/calendar?from=${encodeURIComponent(
-          reportDate
-        )}&to=${encodeURIComponent(reportDate)}`;
+    const reqSeq = ++this.syncSeq;
 
-        const data = await this.requestApi<any>(endpoint, {
+    const syncTask = (async (): Promise<SyncBranchResult> => {
+      const endpoint = `/api/class-sessions/calendar?from=${encodeURIComponent(
+        reportDate
+      )}&to=${encodeURIComponent(reportDate)}`;
+
+      try {
+        const { data, httpStatus } = await this.requestApiWithMeta<any>(endpoint, {
           branchId: trimmedBranchId,
         });
 
-        const rawSessions: RawCalendarSession[] = Array.isArray(data?.sessions)
-          ? data.sessions
-          : Array.isArray(data)
-          ? data
-          : [];
-
         const nowISO = new Date().toISOString();
+        const { sessions: rawSessions } = this.validateCalendarPayload(data, endpoint);
+
+        this.logStructured('Request', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          endpoint,
+          httpStatus,
+          fetchedAt: nowISO,
+          sessionCount: rawSessions.length,
+          calculationVersion: CURRENT_CALCULATION_VERSION,
+          dataSource: 'api',
+        });
+
+        const sessionLogs: SessionEvaluationLog[] = [];
         const snapshotBase = aggregateCalendarSessions(
           rawSessions,
           reportDate,
           trimmedBranchId,
-          nowISO
+          {
+            syncedAtISO: nowISO,
+            onSessionEvaluated: (log) => {
+              sessionLogs.push(log);
+            },
+            onDuplicateConflict: (info) => {
+              this.logStructured('DuplicateConflict', {
+                branchCode,
+                attendanceBranchId: trimmedBranchId,
+                reportDate,
+                ...info,
+              });
+            },
+          }
         );
+
+        for (const sLog of sessionLogs) {
+          this.logStructured('Session', {
+            branchCode,
+            attendanceBranchId: trimmedBranchId,
+            reportDate,
+            ...sLog,
+          });
+        }
+
         const signature = this.signSnapshot(snapshotBase);
 
         const record: AttendanceDailyRecord = {
@@ -910,10 +1106,94 @@ export class VietBacConnectorService {
           attendanceBranchName,
           isStale: false,
           updatedAt: nowISO,
+          dataSource: 'api',
         };
 
-        this.attendanceCache.set(recordId, record);
-        this.saveAttendanceToDisk();
+        this.logStructured('AggregatedSummary', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          present: record.present,
+          makeup: record.makeup,
+          supplementary: record.supplementary,
+          totalAttending: record.totalAttending,
+          absent: record.absent,
+          excusedAbsent: record.excusedAbsent,
+          unreachable: record.unreachable,
+          unmarkedCount: record.unmarkedCount,
+          unmarkedStatus: record.unmarkedStatus,
+          totalRecorded: record.totalRecorded,
+          dueSessions: record.dueSessions,
+          markedSessions: record.markedSessions,
+          partialSessions: record.partialSessions,
+          missedSessions: record.missedSessions,
+          upcomingSessions: record.upcomingSessions,
+          calculationVersion: record.calculationVersion,
+          dataSource: 'api',
+        });
+
+        // Cross-check session obligation counts against `/api/reports/dashboard` ONLY for current Vietnam date
+        if (reportDate === getVietnamTodayISO()) {
+          try {
+            const dashRes = await this.requestApiWithMeta<any>('/api/reports/dashboard', {
+              branchId: trimmedBranchId,
+            });
+            const totals = dashRes.data?.todayMarking?.totals;
+            if (totals && typeof totals === 'object') {
+              const matches =
+                Number(totals.due) === record.dueSessions &&
+                Number(totals.marked) === record.markedSessions &&
+                Number(totals.partial) === record.partialSessions &&
+                Number(totals.missed) === record.missedSessions;
+              this.logStructured('DashboardVerification', {
+                branchCode,
+                attendanceBranchId: trimmedBranchId,
+                reportDate,
+                matches,
+                calendar: {
+                  due: record.dueSessions,
+                  marked: record.markedSessions,
+                  partial: record.partialSessions,
+                  missed: record.missedSessions,
+                },
+                dashboard: {
+                  due: totals.due,
+                  marked: totals.marked,
+                  partial: totals.partial,
+                  missed: totals.missed,
+                },
+              });
+            }
+          } catch {
+            // Optional verification endpoint: ignore 403/404 or absence without impacting calendar sync
+          }
+        }
+
+        // Prevent stale/out-of-order response from overwriting a newer committed response
+        const committedSeq = this.committedSyncSeq.get(cacheKey) || 0;
+        if (reqSeq >= committedSeq) {
+          this.committedSyncSeq.set(cacheKey, reqSeq);
+          this.attendanceCache.set(cacheKey, record);
+          this.saveAttendanceToDisk();
+          this.logStructured('CacheUpdated', {
+            cacheKey,
+            reportDate,
+            branchCode,
+            attendanceBranchId: trimmedBranchId,
+            calculationVersion: record.calculationVersion,
+            syncStatus: record.syncStatus,
+            isStale: false,
+            syncedAt: record.syncedAt,
+          });
+        } else {
+          const newerRecord = this.attendanceCache.get(cacheKey) || record;
+          return {
+            branchCode,
+            status: 'synced',
+            record: newerRecord,
+          };
+        }
+
         this.recordSuccess();
 
         return {
@@ -924,16 +1204,44 @@ export class VietBacConnectorService {
       } catch (err) {
         const errMsg =
           err instanceof Error ? err.message : 'Không thể đồng bộ dữ liệu điểm danh.';
+        const errHttpStatus =
+          err && typeof err === 'object' && 'httpStatus' in err
+            ? Number((err as { httpStatus?: number }).httpStatus) || 0
+            : 0;
         this.recordFailure(errMsg);
 
-        if (existingCached && existingCached.attendanceBranchId === trimmedBranchId) {
+        this.logStructured('Request', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          endpoint,
+          httpStatus: errHttpStatus,
+          fetchedAt: new Date().toISOString(),
+          sessionCount: 0,
+          calculationVersion: CURRENT_CALCULATION_VERSION,
+          dataSource: existingCached ? 'stale_cache' : 'error',
+          errorMessage: errMsg,
+        });
+
+        const latestGood = this.attendanceCache.get(cacheKey);
+        const validRetained =
+          latestGood &&
+          latestGood.reportDate === reportDate &&
+          latestGood.branchCode === branchCode &&
+          latestGood.attendanceBranchId === trimmedBranchId &&
+          latestGood.calculationVersion === CURRENT_CALCULATION_VERSION
+            ? latestGood
+            : existingCached;
+
+        if (validRetained) {
           const staleRecord: AttendanceDailyRecord = {
-            ...existingCached,
+            ...validRetained,
             isStale: true,
             syncStatus: 'stale',
+            dataSource: 'stale_cache',
             errorMessage: errMsg,
           };
-          this.attendanceCache.set(recordId, staleRecord);
+          this.attendanceCache.set(cacheKey, staleRecord);
           return {
             branchCode,
             status: 'stale',

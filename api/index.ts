@@ -7,10 +7,18 @@ import express, { Request, Response, NextFunction } from 'express';
 // 1. Self-Contained Configuration & Types (Zero relative imports for Vercel ESM)
 // ---------------------------------------------------------------------------
 
-const FIREBASE_PROJECT_ID = 'gen-lang-client-0481054032';
-const FIREBASE_DATABASE_ID = 'ai-studio-2d9fe3f9-a499-4106-8340-00e55d0ff310';
+const FIREBASE_PROJECT_ID = 'gen-lang-client-0570930666';
+const FIREBASE_DATABASE_ID = 'ai-studio-460f9bc5-f506-49ca-be7c-1a77b205ddac';
 const ADMIN_EMAIL = 'hungdttn1991@gmail.com';
 const ADMIN_GATE_CREDENTIAL = '0353518999';
+
+function getVietnamTodayISO(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
 
 const DEFAULT_SERVER_SECRET =
   process.env.VIETBAC_SERVER_SECRET ||
@@ -53,7 +61,15 @@ function resolveWritableDataDir(): string {
   }
 }
 
-const CURRENT_CALCULATION_VERSION = 2;
+const CURRENT_CALCULATION_VERSION = 3;
+
+type AttendanceSessionState =
+  | 'marked'
+  | 'partial'
+  | 'missed'
+  | 'upcoming'
+  | 'moved'
+  | 'notTaught';
 
 interface AttendanceSnapshot {
   attendanceBranchId: string;
@@ -65,6 +81,7 @@ interface AttendanceSnapshot {
   unreachable: number;
   supplementary: number;
   unmarkedCount: number;
+  unmarkedStatus?: 'known' | 'unknown';
   totalRecorded: number;
   dueSessions: number;
   markedSessions: number;
@@ -86,6 +103,7 @@ interface AttendanceDailyRecord extends AttendanceSnapshot {
   isStale?: boolean;
   errorMessage?: string;
   updatedAt?: string;
+  dataSource?: 'api' | 'cache' | 'stale_cache';
 }
 
 interface RemoteBranchItem {
@@ -130,20 +148,61 @@ interface StoredIntegrationConfig {
 }
 
 interface RawCalendarSession {
-  date?: string;
-  classId?: number | string;
-  shiftId?: number | string;
   sessionId?: number | string | null;
-  state?: string;
+  classId?: number | string;
+  date?: string;
+  shiftId?: number | string;
+  shiftName?: string | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  state?: AttendanceSessionState | string;
   due?: boolean;
   isExtra?: boolean;
   present?: number | null;
   makeup?: number | null;
+  supplementary?: number | null;
   absent?: number | null;
   unreachable?: number | null;
-  supplementary?: number | null;
+  absentMadeUp?: number | null;
+  unreachableMadeUp?: number | null;
   expected?: number | null;
   recorded?: number | null;
+  movedTo?: { date?: string; shiftId?: number | string } | string | null;
+  movedFrom?: { date?: string; shiftId?: number | string } | string | null;
+  markedAt?: string | null;
+  markedBy?: string | null;
+  markedByRole?: string | null;
+  unmarked?: number | null;
+  unmarkedCount?: number | null;
+}
+
+interface SessionEvaluationLog {
+  sessionId: number | string | null;
+  classId: number | string | null;
+  date: string;
+  shiftId: number | string | null;
+  state: string;
+  due: boolean | null;
+  isExtra: boolean | null;
+  expected: number | null;
+  recorded: number | null;
+  present: number | null;
+  makeup: number | null;
+  supplementary: number | null;
+  absent: number | null;
+  includedInAttendanceTotals: boolean;
+  includedInMarkingTotals: boolean;
+  exclusionReason: string | null;
+}
+
+interface AggregateCalendarOptions {
+  syncedAtISO?: string;
+  onSessionEvaluated?: (log: SessionEvaluationLog) => void;
+  onDuplicateConflict?: (info: {
+    uniqueKey: string;
+    sessionId: number | string | null;
+    reason: string;
+  }) => void;
 }
 
 interface SyncRequestBranch {
@@ -160,34 +219,100 @@ interface SyncBranchResult {
   errorMessage?: string;
 }
 
+function getNormalizedSessionTimestamp(val?: string | null): number {
+  if (!val) return -1;
+  const t = Date.parse(val);
+  return Number.isFinite(t) ? t : -1;
+}
+
+function areSessionRecordsEquivalent(a: RawCalendarSession, b: RawCalendarSession): boolean {
+  return (
+    String(a.state || '').toLowerCase() === String(b.state || '').toLowerCase() &&
+    Boolean(a.due) === Boolean(b.due) &&
+    Boolean(a.isExtra) === Boolean(b.isExtra) &&
+    (a.present ?? null) === (b.present ?? null) &&
+    (a.makeup ?? null) === (b.makeup ?? null) &&
+    (a.supplementary ?? null) === (b.supplementary ?? null) &&
+    (a.absent ?? null) === (b.absent ?? null) &&
+    (a.unreachable ?? null) === (b.unreachable ?? null) &&
+    (a.expected ?? null) === (b.expected ?? null) &&
+    (a.recorded ?? null) === (b.recorded ?? null) &&
+    (a.markedAt ?? null) === (b.markedAt ?? null)
+  );
+}
+
+function choosePreferredDuplicateSession(
+  prev: RawCalendarSession,
+  next: RawCalendarSession
+): RawCalendarSession {
+  const prevMarkedAt = getNormalizedSessionTimestamp(prev.markedAt);
+  const nextMarkedAt = getNormalizedSessionTimestamp(next.markedAt);
+  if (nextMarkedAt !== prevMarkedAt) {
+    return nextMarkedAt > prevMarkedAt ? next : prev;
+  }
+
+  const prevHasSid = prev.sessionId !== undefined && prev.sessionId !== null && String(prev.sessionId) !== '';
+  const nextHasSid = next.sessionId !== undefined && next.sessionId !== null && String(next.sessionId) !== '';
+  if (nextHasSid !== prevHasSid) {
+    return nextHasSid ? next : prev;
+  }
+
+  const prevState = String(prev.state || '').toLowerCase();
+  const nextState = String(next.state || '').toLowerCase();
+  const stateRank = (st: string) =>
+    st === 'marked' ? 4 : st === 'partial' ? 3 : st === 'missed' ? 2 : st === 'upcoming' ? 1 : 0;
+  if (stateRank(nextState) !== stateRank(prevState)) {
+    return stateRank(nextState) > stateRank(prevState) ? next : prev;
+  }
+
+  return next;
+}
+
 function aggregateCalendarSessions(
   rawSessions: RawCalendarSession[],
   reportDate: string,
   attendanceBranchId: string,
-  syncedAtISO?: string
+  syncedAtISOOrOptions?: string | AggregateCalendarOptions
 ): AttendanceSnapshot {
+  const opts: AggregateCalendarOptions =
+    typeof syncedAtISOOrOptions === 'string'
+      ? { syncedAtISO: syncedAtISOOrOptions }
+      : syncedAtISOOrOptions || {};
+
   const dedupedMap = new Map<string, RawCalendarSession>();
 
   for (const s of rawSessions || []) {
-    if (!s) continue;
+    if (!s || typeof s !== 'object') continue;
     const sessionDate = typeof s.date === 'string' ? s.date.slice(0, 10) : reportDate;
     if (sessionDate !== reportDate) continue;
 
+    const hasSessionId =
+      s.sessionId !== undefined && s.sessionId !== null && String(s.sessionId).trim() !== '';
+
     const classKey = s.classId !== undefined && s.classId !== null ? String(s.classId) : 'c0';
     const shiftKey = s.shiftId !== undefined && s.shiftId !== null ? String(s.shiftId) : 's0';
-    const sessKey =
-      s.sessionId !== undefined && s.sessionId !== null ? String(s.sessionId) : 'slot';
-    const uniqueKey = `${sessionDate}:${classKey}:${shiftKey}:${sessKey}`;
+    const extraKey = s.isExtra ? 'extra' : 'regular';
+    const timeKey = `${s.startTime || ''}-${s.endTime || ''}`;
+    const stateKey = String(s.state || '').toLowerCase();
+    const movedFromKey = s.movedFrom ? JSON.stringify(s.movedFrom) : '';
+
+    const uniqueKey = hasSessionId
+      ? `sid:${sessionDate}:${String(s.sessionId).trim()}`
+      : `slot:${sessionDate}:${classKey}:${shiftKey}:${extraKey}:${timeKey}:${stateKey}:${movedFromKey}`;
 
     if (!dedupedMap.has(uniqueKey)) {
       dedupedMap.set(uniqueKey, s);
     } else {
       const prev = dedupedMap.get(uniqueKey)!;
-      if (
-        (s.recorded || 0) > (prev.recorded || 0) ||
-        (s.state === 'marked' && prev.state !== 'marked')
-      ) {
-        dedupedMap.set(uniqueKey, s);
+      if (!areSessionRecordsEquivalent(prev, s)) {
+        if (opts.onDuplicateConflict) {
+          opts.onDuplicateConflict({
+            uniqueKey,
+            sessionId: s.sessionId ?? null,
+            reason: 'Conflicting duplicate calendar session payload for same identifier',
+          });
+        }
+        dedupedMap.set(uniqueKey, choosePreferredDuplicateSession(prev, s));
       }
     }
   }
@@ -198,6 +323,7 @@ function aggregateCalendarSessions(
   let unreachable = 0;
   let supplementary = 0;
   let unmarkedCount = 0;
+  let hasUnknownUnmarked = false;
 
   let dueSessions = 0;
   let markedSessions = 0;
@@ -207,60 +333,115 @@ function aggregateCalendarSessions(
 
   for (const s of dedupedMap.values()) {
     const state = String(s.state || '').toLowerCase();
-    if (state === 'moved') continue;
+    const sessionDate = typeof s.date === 'string' ? s.date.slice(0, 10) : reportDate;
+    const isNotTaught = state === 'nottaught' || state === 'not_taught';
 
-    if (state === 'upcoming' || s.due === false) {
-      if (state === 'upcoming') {
-        upcomingSessions += 1;
-        continue;
+    let includedInAttendanceTotals = false;
+    let includedInMarkingTotals = false;
+    let exclusionReason: string | null = null;
+
+    if (state === 'moved') {
+      exclusionReason = 'state_moved';
+    } else if (isNotTaught) {
+      exclusionReason = 'state_nottaught';
+    } else if (state === 'upcoming') {
+      upcomingSessions += 1;
+      exclusionReason = 'state_upcoming';
+    } else {
+      if (state === 'marked' || state === 'partial') {
+        const sPresent = Math.max(0, Number(s.present) || 0);
+        const sMakeup = Math.max(0, Number(s.makeup) || 0);
+        const sAbsent = Math.max(0, Number(s.absent) || 0);
+        const sUnreachable = Math.max(0, Number(s.unreachable) || 0);
+        const sSupplementary = Math.max(0, Number(s.supplementary) || 0);
+
+        present += sPresent;
+        makeup += sMakeup;
+        absent += sAbsent;
+        unreachable += Math.min(sAbsent, sUnreachable);
+        supplementary += sSupplementary;
+        includedInAttendanceTotals = true;
       }
-      if (state !== 'marked' && state !== 'partial' && state !== 'missed') {
-        upcomingSessions += 1;
-        continue;
-      }
-    }
 
-    dueSessions += 1;
-    const isMarkedOrPartial = state === 'marked' || state === 'partial';
-
-    if (state === 'marked') {
-      markedSessions += 1;
-    } else if (state === 'partial') {
-      partialSessions += 1;
-    } else if (state === 'missed') {
-      missedSessions += 1;
-    }
-
-    if (isMarkedOrPartial) {
-      const p = Math.max(0, Number(s.present) || 0);
-      const m = Math.max(0, Number(s.makeup) || 0);
-      const a = Math.max(0, Number(s.absent) || 0);
-      const u = Math.min(a, Math.max(0, Number(s.unreachable) || 0));
-      const sup = Math.max(0, Number(s.supplementary) || 0);
-
-      // Preserve C, B, TC, and absent as returned by API without type conversion
-      present += p;
-      makeup += m;
-      absent += a;
-      unreachable += u;
-      supplementary += sup;
-    }
-
-    // Calculate unmarked turns for sessions that have ended/started but are not fully marked.
-    // Note: when recorded is omitted, NEVER include supplementary so TC never offsets unmarked core students.
-    if (state === 'missed' || state === 'partial') {
-      const expected = typeof s.expected === 'number' && s.expected > 0 ? s.expected : null;
-      const recorded =
-        typeof s.recorded === 'number' && s.recorded >= 0
-          ? s.recorded
-          : (Number(s.present) || 0) + (Number(s.absent) || 0) + (Number(s.makeup) || 0);
-
-      if (expected !== null) {
-        const diffUnmarked = Math.max(0, expected - recorded);
-        unmarkedCount += diffUnmarked > 0 ? diffUnmarked : 1;
+      if (s.due !== true) {
+        exclusionReason = includedInAttendanceTotals
+          ? 'due_false_attendance_only'
+          : 'due_false';
       } else {
-        unmarkedCount += 1;
+        includedInMarkingTotals = true;
+        dueSessions += 1;
+
+        if (state === 'marked') {
+          markedSessions += 1;
+        } else if (state === 'partial') {
+          partialSessions += 1;
+        } else if (state === 'missed') {
+          missedSessions += 1;
+        }
+
+        if (state === 'partial' || state === 'missed') {
+          const directUnmarked =
+            typeof s.unmarked === 'number' && Number.isFinite(s.unmarked) && s.unmarked >= 0
+              ? s.unmarked
+              : typeof s.unmarkedCount === 'number' &&
+                Number.isFinite(s.unmarkedCount) &&
+                s.unmarkedCount >= 0
+              ? s.unmarkedCount
+              : null;
+
+          if (directUnmarked !== null) {
+            unmarkedCount += directUnmarked;
+          } else {
+            const expected =
+              typeof s.expected === 'number' && Number.isFinite(s.expected) && s.expected >= 0
+                ? s.expected
+                : null;
+            const recorded =
+              typeof s.recorded === 'number' && Number.isFinite(s.recorded) && s.recorded >= 0
+                ? s.recorded
+                : null;
+
+            if (expected === null) {
+              hasUnknownUnmarked = true;
+            } else if (expected === 0) {
+              unmarkedCount += 0;
+            } else if (recorded !== null) {
+              unmarkedCount += Math.max(0, expected - recorded);
+            } else if (
+              state === 'missed' &&
+              (s.sessionId === null || s.sessionId === undefined) &&
+              (Number(s.present) || 0) === 0 &&
+              (Number(s.absent) || 0) === 0 &&
+              (Number(s.makeup) || 0) === 0
+            ) {
+              unmarkedCount += expected;
+            } else {
+              hasUnknownUnmarked = true;
+            }
+          }
+        }
       }
+    }
+
+    if (opts.onSessionEvaluated) {
+      opts.onSessionEvaluated({
+        sessionId: s.sessionId ?? null,
+        classId: s.classId ?? null,
+        date: sessionDate,
+        shiftId: s.shiftId ?? null,
+        state: String(s.state ?? ''),
+        due: typeof s.due === 'boolean' ? s.due : null,
+        isExtra: typeof s.isExtra === 'boolean' ? s.isExtra : null,
+        expected: typeof s.expected === 'number' ? s.expected : null,
+        recorded: typeof s.recorded === 'number' ? s.recorded : null,
+        present: typeof s.present === 'number' ? s.present : null,
+        makeup: typeof s.makeup === 'number' ? s.makeup : null,
+        supplementary: typeof s.supplementary === 'number' ? s.supplementary : null,
+        absent: typeof s.absent === 'number' ? s.absent : null,
+        includedInAttendanceTotals,
+        includedInMarkingTotals,
+        exclusionReason,
+      });
     }
   }
 
@@ -278,6 +459,7 @@ function aggregateCalendarSessions(
     unreachable,
     supplementary,
     unmarkedCount,
+    unmarkedStatus: hasUnknownUnmarked ? 'unknown' : 'known',
     totalRecorded,
     dueSessions,
     markedSessions,
@@ -285,7 +467,7 @@ function aggregateCalendarSessions(
     missedSessions,
     upcomingSessions,
     syncStatus: 'synced',
-    syncedAt: syncedAtISO || new Date().toISOString(),
+    syncedAt: opts.syncedAtISO || new Date().toISOString(),
     calculationVersion: CURRENT_CALCULATION_VERSION,
   };
 }
@@ -342,6 +524,8 @@ class ServerlessVietBacService {
   private remoteBranchesCache: { items: RemoteBranchItem[]; fetchedAt: number } | null = null;
   private loginRateLimitedUntil: number = 0;
   private credentialsRejected: boolean = false;
+  private syncSeq: number = 0;
+  private committedSyncSeq: Map<string, number> = new Map();
 
   constructor() {
     const defaultUsername = process.env.VIETBAC_API_USERNAME || 'admin';
@@ -372,6 +556,18 @@ class ServerlessVietBacService {
     };
 
     this.loadFromDisk();
+  }
+
+  private buildCacheKey(
+    reportDate: string,
+    branchCode: string,
+    attendanceBranchId: string
+  ): string {
+    return `${reportDate}_${branchCode}_${attendanceBranchId.trim()}`;
+  }
+
+  private logStructured(tag: string, data: Record<string, unknown>): void {
+    console.info(`[VietBacSync][${tag}] ${JSON.stringify(data)}`);
   }
 
   private loadFromDisk(): void {
@@ -416,11 +612,21 @@ class ServerlessVietBacService {
         const rawRecords = JSON.parse(fs.readFileSync(attendanceFile, 'utf8'));
         let evictedLegacyCache = false;
         if (rawRecords && typeof rawRecords === 'object') {
-          for (const [key, val] of Object.entries(rawRecords)) {
+          for (const val of Object.values(rawRecords)) {
             if (val && typeof val === 'object') {
               const rec = val as AttendanceDailyRecord;
-              if (rec.calculationVersion === CURRENT_CALCULATION_VERSION) {
-                this.attendanceCache.set(key, rec);
+              if (
+                rec.calculationVersion === CURRENT_CALCULATION_VERSION &&
+                rec.reportDate &&
+                rec.branchCode &&
+                rec.attendanceBranchId
+              ) {
+                const cacheKey = this.buildCacheKey(
+                  rec.reportDate,
+                  rec.branchCode,
+                  rec.attendanceBranchId
+                );
+                this.attendanceCache.set(cacheKey, rec);
               } else {
                 evictedLegacyCache = true;
               }
@@ -758,7 +964,7 @@ class ServerlessVietBacService {
     }
   }
 
-  public async requestApi<T = any>(
+  public async requestApiWithMeta<T = any>(
     endpointPath: string,
     options?: {
       method?: string;
@@ -767,7 +973,7 @@ class ServerlessVietBacService {
       isManualAction?: boolean;
     },
     allowRetry401 = true
-  ): Promise<T> {
+  ): Promise<{ data: T; httpStatus: number }> {
     if (this.cookieJar.size === 0) {
       await this.login(Boolean(options?.isManualAction));
     }
@@ -804,14 +1010,17 @@ class ServerlessVietBacService {
       this.cookieJar.clear();
       this.saveConfigToDisk();
       await this.login(Boolean(options?.isManualAction));
-      return this.requestApi<T>(endpointPath, options, false);
+      return this.requestApiWithMeta<T>(endpointPath, options, false);
     }
 
     let payload: any = null;
+    let parseFailed = false;
     try {
-      payload = await res.json();
+      const rawText = await res.text();
+      payload = rawText ? JSON.parse(rawText) : null;
     } catch {
       payload = null;
+      parseFailed = true;
     }
 
     if (!res.ok) {
@@ -820,10 +1029,42 @@ class ServerlessVietBacService {
         payload?.message ||
         `Lỗi máy chủ API (${endpointPath} trả về HTTP ${res.status})`;
       this.recordFailure(errMsg);
-      throw new Error(errMsg);
+      const err = new Error(errMsg) as Error & { httpStatus?: number };
+      err.httpStatus = res.status;
+      throw err;
     }
 
-    return (payload?.data !== undefined ? payload.data : payload) as T;
+    if (parseFailed || payload === null) {
+      const errMsg = `Phản hồi từ máy chủ API (${endpointPath}) không phải JSON hợp lệ (HTTP ${res.status}).`;
+      this.recordFailure(errMsg);
+      const err = new Error(errMsg) as Error & { httpStatus?: number };
+      err.httpStatus = res.status;
+      throw err;
+    }
+
+    const unwrapped =
+      payload && typeof payload === 'object' && 'data' in payload && payload.data !== undefined
+        ? payload.data
+        : payload;
+
+    return {
+      data: unwrapped as T,
+      httpStatus: res.status,
+    };
+  }
+
+  public async requestApi<T = any>(
+    endpointPath: string,
+    options?: {
+      method?: string;
+      branchId?: string;
+      body?: any;
+      isManualAction?: boolean;
+    },
+    allowRetry401 = true
+  ): Promise<T> {
+    const res = await this.requestApiWithMeta<T>(endpointPath, options, allowRetry401);
+    return res.data;
   }
 
   public async testConnection(override?: {
@@ -962,13 +1203,39 @@ class ServerlessVietBacService {
 
   public getCachedRecordsForDate(reportDate: string): Record<string, AttendanceDailyRecord> {
     const result: Record<string, AttendanceDailyRecord> = {};
-    const prefix = `${reportDate}_`;
-    for (const [key, record] of this.attendanceCache.entries()) {
-      if (key.startsWith(prefix) && record.calculationVersion === CURRENT_CALCULATION_VERSION) {
-        result[record.branchCode] = record;
+    for (const record of this.attendanceCache.values()) {
+      if (
+        record.reportDate === reportDate &&
+        record.calculationVersion === CURRENT_CALCULATION_VERSION
+      ) {
+        const prev = result[record.branchCode];
+        if (!prev || Date.parse(record.syncedAt) >= Date.parse(prev.syncedAt)) {
+          result[record.branchCode] = record;
+        }
       }
     }
     return result;
+  }
+
+  private validateCalendarPayload(data: unknown, endpoint: string): {
+    classes: unknown[];
+    sessions: RawCalendarSession[];
+  } {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error(
+        `Dữ liệu API ${endpoint} sai cấu trúc hợp đồng (payload phải là object chứa classes và sessions).`
+      );
+    }
+    const obj = data as Record<string, unknown>;
+    if (!Array.isArray(obj.sessions) || !Array.isArray(obj.classes)) {
+      throw new Error(
+        `Dữ liệu API ${endpoint} sai cấu trúc hợp đồng (thiếu mảng classes hoặc sessions hợp lệ).`
+      );
+    }
+    return {
+      classes: obj.classes,
+      sessions: obj.sessions as RawCalendarSession[],
+    };
   }
 
   private computeSnapshotSignature(snap: AttendanceSnapshot): string {
@@ -983,6 +1250,7 @@ class ServerlessVietBacService {
       snap.unreachable,
       snap.supplementary,
       snap.unmarkedCount,
+      snap.unmarkedStatus ?? 'known',
       snap.totalRecorded,
       snap.dueSessions,
       snap.markedSessions,
@@ -1008,11 +1276,11 @@ class ServerlessVietBacService {
       attendanceBranchId,
       attendanceBranchName,
       reportDate,
-      forceRefresh,
+      forceRefresh = false,
     } = params;
-    const recordId = `${reportDate}_${branchCode}`;
+    const trimmedBranchId = attendanceBranchId?.trim();
 
-    if (!attendanceBranchId || !String(attendanceBranchId).trim()) {
+    if (!trimmedBranchId) {
       return {
         branchCode,
         status: 'unlinked',
@@ -1021,62 +1289,136 @@ class ServerlessVietBacService {
       };
     }
 
-    const rawCached = this.attendanceCache.get(recordId) || null;
+    const cacheKey = this.buildCacheKey(reportDate, branchCode, trimmedBranchId);
+    const recordId = `${reportDate}_${branchCode}`;
+
+    const rawCached = this.attendanceCache.get(cacheKey) || null;
     const cached =
-      rawCached && rawCached.calculationVersion === CURRENT_CALCULATION_VERSION ? rawCached : null;
+      rawCached &&
+      rawCached.reportDate === reportDate &&
+      rawCached.branchCode === branchCode &&
+      rawCached.attendanceBranchId === trimmedBranchId &&
+      rawCached.calculationVersion === CURRENT_CALCULATION_VERSION
+        ? rawCached
+        : null;
     if (rawCached && !cached) {
-      this.attendanceCache.delete(recordId);
+      this.attendanceCache.delete(cacheKey);
     }
 
     if (!this.config.username || !this.config.password) {
+      if (cached) {
+        const staleRecord: AttendanceDailyRecord = {
+          ...cached,
+          isStale: true,
+          syncStatus: 'stale',
+          dataSource: 'stale_cache',
+          errorMessage: 'Admin chưa cấu hình tài khoản kết nối API trong mục Cài đặt tích hợp.',
+        };
+        return {
+          branchCode,
+          status: 'stale',
+          record: staleRecord,
+          errorMessage: staleRecord.errorMessage,
+        };
+      }
       return {
         branchCode,
         status: 'not_configured',
-        record: cached ? { ...cached, isStale: true } : null,
+        record: null,
         errorMessage: 'Admin chưa cấu hình tài khoản kết nối API trong mục Cài đặt tích hợp.',
       };
     }
 
     const cacheTtlMs = Math.max(15_000, (this.config.syncIntervalSec || 60) * 1000);
-    if (!forceRefresh && cached && cached.syncedAt && !cached.isStale) {
+    if (!forceRefresh && cached && cached.syncedAt && !cached.isStale && cached.syncStatus === 'synced') {
       const ageMs = Date.now() - new Date(cached.syncedAt).getTime();
       if (ageMs >= 0 && ageMs < Math.min(cacheTtlMs, 45_000)) {
+        const cacheHitRecord: AttendanceDailyRecord = {
+          ...cached,
+          dataSource: 'cache',
+        };
+        this.logStructured('Request', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          endpoint: `/api/class-sessions/calendar?from=${reportDate}&to=${reportDate}`,
+          httpStatus: 200,
+          fetchedAt: cached.syncedAt,
+          sessionCount: cached.dueSessions + cached.upcomingSessions,
+          calculationVersion: CURRENT_CALCULATION_VERSION,
+          dataSource: 'cache',
+        });
         return {
           branchCode,
           status: 'synced',
-          record: cached,
+          record: cacheHitRecord,
         };
       }
     }
 
-    const inFlightKey = `${reportDate}:${branchCode}:${attendanceBranchId}`;
+    const inFlightKey = `${cacheKey}:${forceRefresh ? 'force' : 'ttl'}`;
     const existingInFlight = this.inFlightSyncs.get(inFlightKey);
     if (existingInFlight) {
       return existingInFlight;
     }
 
+    const reqSeq = ++this.syncSeq;
+
     const syncPromise = (async (): Promise<SyncBranchResult> => {
+      const endpoint = `/api/class-sessions/calendar?from=${encodeURIComponent(
+        reportDate
+      )}&to=${encodeURIComponent(reportDate)}`;
+
       try {
-        const endpoint = `/api/class-sessions/calendar?from=${encodeURIComponent(
-          reportDate
-        )}&to=${encodeURIComponent(reportDate)}`;
-        const data = await this.requestApi<any>(endpoint, {
-          branchId: String(attendanceBranchId).trim(),
+        const { data, httpStatus } = await this.requestApiWithMeta<any>(endpoint, {
+          branchId: trimmedBranchId,
         });
 
-        const rawSessions: RawCalendarSession[] = Array.isArray(data?.sessions)
-          ? data.sessions
-          : Array.isArray(data)
-          ? data
-          : [];
-
         const nowISO = new Date().toISOString();
+        const { sessions: rawSessions } = this.validateCalendarPayload(data, endpoint);
+
+        this.logStructured('Request', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          endpoint,
+          httpStatus,
+          fetchedAt: nowISO,
+          sessionCount: rawSessions.length,
+          calculationVersion: CURRENT_CALCULATION_VERSION,
+          dataSource: 'api',
+        });
+
+        const sessionLogs: SessionEvaluationLog[] = [];
         const aggregated = aggregateCalendarSessions(
           rawSessions,
           reportDate,
-          String(attendanceBranchId).trim(),
-          nowISO
+          trimmedBranchId,
+          {
+            syncedAtISO: nowISO,
+            onSessionEvaluated: (log) => {
+              sessionLogs.push(log);
+            },
+            onDuplicateConflict: (info) => {
+              this.logStructured('DuplicateConflict', {
+                branchCode,
+                attendanceBranchId: trimmedBranchId,
+                reportDate,
+                ...info,
+              });
+            },
+          }
         );
+
+        for (const sLog of sessionLogs) {
+          this.logStructured('Session', {
+            branchCode,
+            attendanceBranchId: trimmedBranchId,
+            reportDate,
+            ...sLog,
+          });
+        }
+
         aggregated.signature = this.computeSnapshotSignature(aggregated);
 
         const record: AttendanceDailyRecord = {
@@ -1088,10 +1430,92 @@ class ServerlessVietBacService {
           attendanceBranchName,
           isStale: false,
           updatedAt: nowISO,
+          dataSource: 'api',
         };
 
-        this.attendanceCache.set(recordId, record);
-        this.saveAttendanceToDisk();
+        this.logStructured('AggregatedSummary', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          present: record.present,
+          makeup: record.makeup,
+          supplementary: record.supplementary,
+          totalAttending: record.totalAttending,
+          absent: record.absent,
+          excusedAbsent: record.excusedAbsent,
+          unreachable: record.unreachable,
+          unmarkedCount: record.unmarkedCount,
+          unmarkedStatus: record.unmarkedStatus,
+          totalRecorded: record.totalRecorded,
+          dueSessions: record.dueSessions,
+          markedSessions: record.markedSessions,
+          partialSessions: record.partialSessions,
+          missedSessions: record.missedSessions,
+          upcomingSessions: record.upcomingSessions,
+          calculationVersion: record.calculationVersion,
+          dataSource: 'api',
+        });
+
+        if (reportDate === getVietnamTodayISO()) {
+          try {
+            const dashRes = await this.requestApiWithMeta<any>('/api/reports/dashboard', {
+              branchId: trimmedBranchId,
+            });
+            const totals = dashRes.data?.todayMarking?.totals;
+            if (totals && typeof totals === 'object') {
+              const matches =
+                Number(totals.due) === record.dueSessions &&
+                Number(totals.marked) === record.markedSessions &&
+                Number(totals.partial) === record.partialSessions &&
+                Number(totals.missed) === record.missedSessions;
+              this.logStructured('DashboardVerification', {
+                branchCode,
+                attendanceBranchId: trimmedBranchId,
+                reportDate,
+                matches,
+                calendar: {
+                  due: record.dueSessions,
+                  marked: record.markedSessions,
+                  partial: record.partialSessions,
+                  missed: record.missedSessions,
+                },
+                dashboard: {
+                  due: totals.due,
+                  marked: totals.marked,
+                  partial: totals.partial,
+                  missed: totals.missed,
+                },
+              });
+            }
+          } catch {
+            // Optional verification endpoint
+          }
+        }
+
+        const committedSeq = this.committedSyncSeq.get(cacheKey) || 0;
+        if (reqSeq >= committedSeq) {
+          this.committedSyncSeq.set(cacheKey, reqSeq);
+          this.attendanceCache.set(cacheKey, record);
+          this.saveAttendanceToDisk();
+          this.logStructured('CacheUpdated', {
+            cacheKey,
+            reportDate,
+            branchCode,
+            attendanceBranchId: trimmedBranchId,
+            calculationVersion: record.calculationVersion,
+            syncStatus: record.syncStatus,
+            isStale: false,
+            syncedAt: record.syncedAt,
+          });
+        } else {
+          const newerRecord = this.attendanceCache.get(cacheKey) || record;
+          return {
+            branchCode,
+            status: 'synced',
+            record: newerRecord,
+          };
+        }
+
         this.recordSuccess(this.config.connectedUser);
 
         return {
@@ -1101,17 +1525,44 @@ class ServerlessVietBacService {
         };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Lỗi đồng bộ dữ liệu điểm danh';
+        const errHttpStatus =
+          err && typeof err === 'object' && 'httpStatus' in err
+            ? Number((err as { httpStatus?: number }).httpStatus) || 0
+            : 0;
         this.recordFailure(errMsg);
 
-        const lastGood = this.attendanceCache.get(recordId);
-        if (lastGood) {
+        this.logStructured('Request', {
+          branchCode,
+          attendanceBranchId: trimmedBranchId,
+          reportDate,
+          endpoint,
+          httpStatus: errHttpStatus,
+          fetchedAt: new Date().toISOString(),
+          sessionCount: 0,
+          calculationVersion: CURRENT_CALCULATION_VERSION,
+          dataSource: cached ? 'stale_cache' : 'error',
+          errorMessage: errMsg,
+        });
+
+        const latestGood = this.attendanceCache.get(cacheKey);
+        const validRetained =
+          latestGood &&
+          latestGood.reportDate === reportDate &&
+          latestGood.branchCode === branchCode &&
+          latestGood.attendanceBranchId === trimmedBranchId &&
+          latestGood.calculationVersion === CURRENT_CALCULATION_VERSION
+            ? latestGood
+            : cached;
+
+        if (validRetained) {
           const staleRecord: AttendanceDailyRecord = {
-            ...lastGood,
+            ...validRetained,
             syncStatus: 'stale',
             isStale: true,
+            dataSource: 'stale_cache',
             errorMessage: errMsg,
           };
-          this.attendanceCache.set(recordId, staleRecord);
+          this.attendanceCache.set(cacheKey, staleRecord);
           return {
             branchCode,
             status: 'stale',
@@ -1322,6 +1773,8 @@ apiApp.post('/api/attendance/sync', async (req: Request, res: Response) => {
     for (const r of syncResults) {
       if (r.record) {
         recordsByBranch[r.branchCode] = r.record;
+      } else if (r.branchCode) {
+        delete recordsByBranch[r.branchCode];
       }
     }
 

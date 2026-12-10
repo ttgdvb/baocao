@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
@@ -79,6 +79,23 @@ function MainWorkspace() {
     Record<string, AttendanceDailyRecord>
   >({});
   const [isSyncingAll, setIsSyncingAll] = useState<boolean>(false);
+
+  const selectedDateRef = useRef<string>(selectedDate);
+  selectedDateRef.current = selectedDate;
+  const branchesRef = useRef<BranchConfig[]>(branches);
+  branchesRef.current = branches;
+  const syncRequestIdRef = useRef<number>(0);
+  const syncAbortControllerRef = useRef<AbortController | null>(null);
+
+  const branchesLinkSignature = useMemo(
+    () =>
+      branches
+        .filter((b) => b.isActive)
+        .map((b) => `${b.branchCode}:${b.attendanceBranchId?.trim() || ''}`)
+        .sort()
+        .join('|'),
+    [branches]
+  );
 
   const isAdmin = isAdminSession || isAdminEmail(user?.email);
 
@@ -193,12 +210,72 @@ function MainWorkspace() {
     return unsubscribe;
   }, [authReady]);
 
+  // Immediately clear stale attendance records from previous date when selectedDate changes
+  useEffect(() => {
+    setAttendanceByBranch({});
+    if (syncAbortControllerRef.current) {
+      syncAbortControllerRef.current.abort();
+      syncAbortControllerRef.current = null;
+    }
+    syncRequestIdRef.current += 1;
+  }, [selectedDate]);
+
+  // Prune records whose attendanceBranchId no longer matches current branch links
+  useEffect(() => {
+    const activeLinkMap = new Map<string, string>();
+    for (const b of branchesRef.current) {
+      if (b.isActive && b.attendanceBranchId?.trim()) {
+        activeLinkMap.set(b.branchCode, b.attendanceBranchId.trim());
+      }
+    }
+    setAttendanceByBranch((prev) => {
+      let changed = false;
+      const next: Record<string, AttendanceDailyRecord> = {};
+      for (const [code, rec] of Object.entries(prev)) {
+        const expectedId = activeLinkMap.get(code);
+        if (
+          expectedId &&
+          rec.reportDate === selectedDateRef.current &&
+          rec.attendanceBranchId?.trim() === expectedId
+        ) {
+          next[code] = rec;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [branchesLinkSignature]);
+
   const handleMergeAttendanceRecords = useCallback(
     (newRecords: Record<string, AttendanceDailyRecord>) => {
-      setAttendanceByBranch((prev) => ({
-        ...prev,
-        ...newRecords,
-      }));
+      const currentDate = selectedDateRef.current;
+      const branchLinkMap = new Map<string, string>();
+      for (const b of branchesRef.current) {
+        if (b.isActive && b.attendanceBranchId?.trim()) {
+          branchLinkMap.set(b.branchCode, b.attendanceBranchId.trim());
+        }
+      }
+
+      const validUpdates: Record<string, AttendanceDailyRecord> = {};
+      for (const [code, rec] of Object.entries(newRecords || {})) {
+        if (!rec) continue;
+        const expectedBranchId = branchLinkMap.get(code);
+        if (
+          rec.reportDate === currentDate &&
+          expectedBranchId &&
+          rec.attendanceBranchId?.trim() === expectedBranchId
+        ) {
+          validUpdates[code] = rec;
+        }
+      }
+
+      if (Object.keys(validUpdates).length > 0) {
+        setAttendanceByBranch((prev) => ({
+          ...prev,
+          ...validUpdates,
+        }));
+      }
     },
     []
   );
@@ -206,35 +283,112 @@ function MainWorkspace() {
   // Sync attendance for all linked branches on selectedDate using the Admin's saved server config
   const syncAllLinkedBranchesForDate = useCallback(
     async (forceRefresh = false) => {
-      const linkedBranches = branches.filter(
+      const targetDate = selectedDate;
+      const currentBranches = branchesRef.current;
+      const linkedBranches = currentBranches.filter(
         (b) => b.isActive && b.attendanceBranchId && b.attendanceBranchId.trim() !== ''
       );
 
+      const branchIdMap = new Map<string, string>();
+      for (const b of linkedBranches) {
+        branchIdMap.set(b.branchCode, b.attendanceBranchId!.trim());
+      }
+
+      const filterValidRecords = (
+        records?: Record<string, AttendanceDailyRecord> | null
+      ): Record<string, AttendanceDailyRecord> => {
+        const out: Record<string, AttendanceDailyRecord> = {};
+        if (!records) return out;
+        for (const [code, rec] of Object.entries(records)) {
+          if (!rec) continue;
+          const expectedBranchId = branchIdMap.get(code);
+          if (
+            rec.reportDate === targetDate &&
+            expectedBranchId &&
+            rec.attendanceBranchId?.trim() === expectedBranchId
+          ) {
+            out[code] = rec;
+          }
+        }
+        return out;
+      };
+
+      if (syncAbortControllerRef.current) {
+        syncAbortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      syncAbortControllerRef.current = controller;
+      const reqId = ++syncRequestIdRef.current;
+
+      const isStillCurrent = () =>
+        !controller.signal.aborted &&
+        reqId === syncRequestIdRef.current &&
+        selectedDateRef.current === targetDate;
+
       try {
-        const cached = await fetchDailyAttendanceCached(selectedDate);
+        const cached = await fetchDailyAttendanceCached(targetDate, controller.signal);
+        if (!isStillCurrent()) return;
         if (cached.recordsByBranch) {
-          setAttendanceByBranch(cached.recordsByBranch);
+          const validCached = filterValidRecords(cached.recordsByBranch);
+          setAttendanceByBranch((prev) => ({ ...prev, ...validCached }));
         }
 
         if (linkedBranches.length === 0) return;
 
         setIsSyncingAll(true);
         const res = await syncAttendanceForBranches({
-          reportDate: selectedDate,
+          reportDate: targetDate,
           branches: linkedBranches,
           forceRefresh,
           requireBranchAuth: false,
+          signal: controller.signal,
         });
-        if (res.recordsByBranch) {
-          setAttendanceByBranch(res.recordsByBranch);
+        if (!isStillCurrent()) return;
+
+        if (res.recordsByBranch || res.results) {
+          setAttendanceByBranch((prev) => {
+            const next = filterValidRecords(res.recordsByBranch);
+            // Preserve partial valid records from previous state if backend omitted a branch without clearing it
+            for (const [code, prevRec] of Object.entries(prev)) {
+              const expectedBranchId = branchIdMap.get(code);
+              if (
+                !next[code] &&
+                expectedBranchId &&
+                prevRec.reportDate === targetDate &&
+                prevRec.attendanceBranchId?.trim() === expectedBranchId
+              ) {
+                const branchResult = res.results?.find((r) => r.branchCode === code);
+                if (!branchResult || (branchResult.status !== 'unlinked' && branchResult.record === null && prevRec.syncStatus !== 'error')) {
+                  next[code] = prevRec;
+                }
+              }
+            }
+            for (const r of res.results || []) {
+              const expectedBranchId = branchIdMap.get(r.branchCode);
+              if (
+                r.record &&
+                r.record.reportDate === targetDate &&
+                expectedBranchId &&
+                r.record.attendanceBranchId?.trim() === expectedBranchId
+              ) {
+                next[r.branchCode] = r.record;
+              }
+            }
+            return next;
+          });
         }
-      } catch {
-        // Retain existing attendanceByBranch state on transient error
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        // Retain existing valid attendanceByBranch state for targetDate on transient error
       } finally {
-        setIsSyncingAll(false);
+        if (reqId === syncRequestIdRef.current) {
+          setIsSyncingAll(false);
+        }
       }
     },
-    [branches, selectedDate]
+    [selectedDate, branchesLinkSignature]
   );
 
   // Auto-sync when opening screen, when selectedDate changes, or when branch links change, plus every 60s
@@ -244,8 +398,14 @@ function MainWorkspace() {
     const timer = window.setInterval(() => {
       syncAllLinkedBranchesForDate(false);
     }, 60_000);
-    return () => window.clearInterval(timer);
-  }, [authReady, selectedDate, syncAllLinkedBranchesForDate]);
+    return () => {
+      window.clearInterval(timer);
+      if (syncAbortControllerRef.current) {
+        syncAbortControllerRef.current.abort();
+        syncAbortControllerRef.current = null;
+      }
+    };
+  }, [authReady, selectedDate, branchesLinkSignature, syncAllLinkedBranchesForDate]);
 
   const handleSelectBranchToReport = (branchCode: string) => {
     setPreselectedBranchCode(branchCode);

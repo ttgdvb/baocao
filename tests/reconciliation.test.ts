@@ -12,11 +12,12 @@ import {
   hasAttendanceChangedSinceSnapshot,
   mergeDefaultBranchesPreservingLinks,
   suggestRemoteBranchMatch,
+  toCleanSnapshot,
 } from '../src/types';
 import { VietBacConnectorService } from '../server/vietbacService';
 
 async function runAllTests() {
-  console.log('=== BẮT ĐẦU CHẠY BỘ KIỂM THỬ ĐỐI SOÁT & ĐỒNG BỘ ĐIỂM DANH (17 KỊCH BẢN) ===\n');
+  console.log('=== BẮT ĐẦU CHẠY BỘ KIỂM THỬ ĐỐI SOÁT & ĐỒNG BỘ ĐIỂM DANH (24 KỊCH BẢN) ===\n');
 
   // ---------------------------------------------------------------------------
   // 1. Đăng nhập API và tự động đăng nhập lại khi phiên hết hạn (HTTP 401)
@@ -75,6 +76,7 @@ async function runAllTests() {
     const connector = new VietBacConnectorService({
       customFetch: mockFetch,
       skipDiskLoad: true,
+      enableStructuredLogs: false,
     });
     connector.updateConfig({
       apiUrl: 'https://app.giaoducvietbac.edu.vn',
@@ -478,6 +480,7 @@ async function runAllTests() {
         return new Response(
           JSON.stringify({
             data: {
+              classes: [],
               sessions: [
                 {
                   date: '2026-12-06',
@@ -507,6 +510,7 @@ async function runAllTests() {
     const connector = new VietBacConnectorService({
       customFetch: mockFetch,
       skipDiskLoad: true,
+      enableStructuredLogs: false,
     });
     connector.updateConfig({
       apiUrl: 'https://app.giaoducvietbac.edu.vn',
@@ -575,6 +579,7 @@ async function runAllTests() {
         return new Response(
           JSON.stringify({
             data: {
+              classes: [],
               sessions: [
                 {
                   date: '2026-12-06',
@@ -604,6 +609,7 @@ async function runAllTests() {
     const connector = new VietBacConnectorService({
       customFetch: mockFetch,
       skipDiskLoad: true,
+      enableStructuredLogs: false,
     });
     connector.updateConfig({
       apiUrl: 'https://app.giaoducvietbac.edu.vn',
@@ -822,11 +828,11 @@ async function runAllTests() {
   }
 
   // ---------------------------------------------------------------------------
-  // 13. Không dùng tăng cường (TC) để bù trừ số học sinh chính khóa chưa điểm danh
+  // 13. Không dùng tăng cường (TC) để bù trừ & không suy đoán recorded khi partial thiếu recorded
   // ---------------------------------------------------------------------------
   {
     const reportDate = '2026-12-08';
-    const agg = aggregateCalendarSessions(
+    const aggUnknown = aggregateCalendarSessions(
       [
         {
           date: reportDate,
@@ -840,25 +846,51 @@ async function runAllTests() {
           makeup: 0,
           absent: 1,
           unreachable: 0,
-          supplementary: 5, // 5 lượt TC không được phép bù trừ vào 3 lượt chính khóa chưa ĐD
+          supplementary: 5,
           expected: 10,
-          recorded: null, // Cố tình thiếu recorded để kiểm tra fallback
+          recorded: null, // Khi recorded thiếu ở partial -> không suy diễn từ present+absent+makeup
         },
       ],
       reportDate,
       '202'
     );
 
-    assert.equal(agg.present, 6);
-    assert.equal(agg.supplementary, 5);
-    assert.equal(agg.totalAttending, 11, 'Tổng đi học (C + B + TC) = 6 + 0 + 5 = 11');
-    assert.equal(
-      agg.unmarkedCount,
-      3,
-      'Chưa điểm danh phải là 10 - (6 + 1) = 3, tuyệt đối không lấy TC=5 bù trừ'
+    assert.equal(aggUnknown.present, 6);
+    assert.equal(aggUnknown.supplementary, 5);
+    assert.equal(aggUnknown.totalAttending, 11, 'Tổng đi học (C + B + TC) = 6 + 0 + 5 = 11');
+    assert.equal(aggUnknown.unmarkedCount, 0, 'Không tự suy đoán recorded khi recorded = null trên partial');
+    assert.equal(aggUnknown.unmarkedStatus, 'unknown', 'Phải đánh dấu unmarkedStatus = unknown khi partial thiếu recorded');
+    assert.equal(aggUnknown.totalRecorded, 12);
+
+    const aggExplicit = aggregateCalendarSessions(
+      [
+        {
+          date: reportDate,
+          classId: 201,
+          shiftId: 1,
+          sessionId: 2002,
+          state: 'partial',
+          due: true,
+          isExtra: false,
+          present: 6,
+          makeup: 0,
+          absent: 1,
+          unreachable: 0,
+          supplementary: 5, // 5 lượt TC không được phép bù trừ vào 3 lượt chính khóa chưa ĐD
+          expected: 10,
+          recorded: 7,
+        },
+      ],
+      reportDate,
+      '202'
     );
-    assert.equal(agg.totalRecorded, 12);
-    console.log('✓ [13/17] Không dùng TC bù trừ unmarkedCount khi thiếu recorded: PASS');
+    assert.equal(
+      aggExplicit.unmarkedCount,
+      3,
+      'Chưa điểm danh phải là expected(10) - recorded(7) = 3, tuyệt đối không lấy TC=5 bù trừ'
+    );
+    assert.equal(aggExplicit.unmarkedStatus, 'known');
+    console.log('✓ [13/24] Không dùng TC bù trừ unmarkedCount & xử lý partial thiếu recorded = unknown: PASS');
   }
 
   // ---------------------------------------------------------------------------
@@ -1078,7 +1110,7 @@ async function runAllTests() {
   }
 
   // ---------------------------------------------------------------------------
-  // 17. Backend sync service trả về totalAttending = C + B + TC & calculationVersion = 2
+  // 17. Backend sync service trả về totalAttending = C + B + TC & calculationVersion = 3
   // ---------------------------------------------------------------------------
   {
     const mockFetch: typeof fetch = async (input: RequestInfo | URL) => {
@@ -1093,6 +1125,7 @@ async function runAllTests() {
         return new Response(
           JSON.stringify({
             data: {
+              classes: [{ classId: 1, name: 'Lớp mẫu' }],
               sessions: [
                 {
                   date: '2026-12-08',
@@ -1122,6 +1155,7 @@ async function runAllTests() {
     const connector = new VietBacConnectorService({
       customFetch: mockFetch,
       skipDiskLoad: true,
+      enableStructuredLogs: false,
     });
     connector.updateConfig({
       apiUrl: 'https://app.giaoducvietbac.edu.vn',
@@ -1144,12 +1178,768 @@ async function runAllTests() {
     assert.equal(res.record?.supplementary, 6);
     assert.equal(res.record?.totalAttending, 40, 'Backend totalAttending = 30 + 4 + 6 = 40');
     assert.equal(res.record?.totalRecorded, 42, 'Backend totalRecorded = 40 + 2 = 42');
-    assert.equal(res.record?.calculationVersion, 2);
+    assert.equal(res.record?.calculationVersion, CURRENT_CALCULATION_VERSION);
+    assert.equal(res.record?.unmarkedStatus, 'known');
+    assert.equal(res.record?.dataSource, 'api');
     assert.ok(res.record?.signature && res.record.signature.length >= 16);
-    console.log('✓ [17/17] Backend sync service trả về C + B + TC và calculationVersion = 2: PASS');
+    console.log('✓ [17/24] Backend sync service trả về C + B + TC và calculationVersion = 3: PASS');
   }
 
-  console.log('\n=== TẤT CẢ 17/17 KỊCH BẢN KIỂM THỬ ĐỀU THÀNH CÔNG (100% PASS) ===');
+  // ---------------------------------------------------------------------------
+  // 18. Đủ 6 trạng thái buổi học, due=false, isExtra=true và giữ nguyên absentMadeUp
+  // ---------------------------------------------------------------------------
+  {
+    const reportDate = '2026-12-09';
+    const rawSessions: RawCalendarSession[] = [
+      // marked + absentMadeUp / unreachableMadeUp (không được trừ vào absent!)
+      {
+        date: reportDate,
+        classId: 10,
+        shiftId: 1,
+        sessionId: 601,
+        state: 'marked',
+        due: true,
+        isExtra: false,
+        present: 10,
+        makeup: 2,
+        supplementary: 1,
+        absent: 4,
+        unreachable: 1,
+        absentMadeUp: 3,
+        unreachableMadeUp: 1,
+        expected: 14,
+        recorded: 14,
+      },
+      // due = false, isExtra = false nhưng state = marked -> vẫn cộng C, B, TC, absent; KHÔNG tăng dueSessions
+      {
+        date: reportDate,
+        classId: 11,
+        shiftId: 1,
+        sessionId: 602,
+        state: 'marked',
+        due: false,
+        isExtra: false,
+        present: 5,
+        makeup: 1,
+        supplementary: 2,
+        absent: 1,
+        unreachable: 0,
+        expected: 6,
+        recorded: 6,
+      },
+      // due = false, isExtra = true -> vẫn cộng C, B, TC, absent; KHÔNG tăng dueSessions
+      {
+        date: reportDate,
+        classId: 12,
+        shiftId: 2,
+        sessionId: 603,
+        state: 'marked',
+        due: false,
+        isExtra: true,
+        present: 0,
+        makeup: 3,
+        supplementary: 4,
+        absent: 0,
+        unreachable: 0,
+        expected: 3,
+        recorded: 3,
+      },
+      // notTaught -> bỏ qua hoàn toàn khỏi cả 2 track
+      {
+        date: reportDate,
+        classId: 13,
+        shiftId: 1,
+        sessionId: 604,
+        state: 'notTaught',
+        due: true,
+        isExtra: false,
+        present: 20,
+        makeup: 5,
+        supplementary: 5,
+        absent: 2,
+        expected: 22,
+        recorded: 22,
+      },
+      // not_taught alias -> bỏ qua hoàn toàn
+      {
+        date: reportDate,
+        classId: 14,
+        shiftId: 1,
+        sessionId: 605,
+        state: 'not_taught',
+        due: true,
+        isExtra: false,
+        present: 15,
+        makeup: 0,
+        supplementary: 0,
+        absent: 1,
+        expected: 16,
+        recorded: 16,
+      },
+      // moved -> bỏ qua hoàn toàn
+      {
+        date: reportDate,
+        classId: 15,
+        shiftId: 1,
+        sessionId: 606,
+        state: 'moved',
+        due: false,
+        isExtra: false,
+        present: 12,
+        makeup: 0,
+        supplementary: 0,
+        absent: 0,
+        expected: 12,
+        recorded: 12,
+        movedTo: { date: '2026-12-11', shiftId: 2 },
+      },
+      // upcoming -> chỉ tăng upcomingSessions
+      {
+        date: reportDate,
+        classId: 16,
+        shiftId: 4,
+        sessionId: null,
+        state: 'upcoming',
+        due: false,
+        isExtra: false,
+        present: null,
+        makeup: null,
+        supplementary: null,
+        absent: null,
+        expected: 18,
+        recorded: null,
+      },
+    ];
+
+    const agg = aggregateCalendarSessions(rawSessions, reportDate, '1');
+    assert.equal(agg.present, 15, 'C = 10 + 5 + 0 = 15 (không mất due=false, bỏ notTaught/moved)');
+    assert.equal(agg.makeup, 6, 'B = 2 + 1 + 3 = 6');
+    assert.equal(agg.supplementary, 7, 'TC = 1 + 2 + 4 = 7');
+    assert.equal(agg.absent, 5, 'Absent = 4 + 1 = 5 (KHÔNG trừ absentMadeUp=3)');
+    assert.equal(agg.unreachable, 1, 'Unreachable = 1 (KHÔNG trừ unreachableMadeUp=1)');
+    assert.equal(agg.dueSessions, 1, 'Chỉ buổi sessionId=601 có due=true hợp lệ');
+    assert.equal(agg.markedSessions, 1);
+    assert.equal(agg.upcomingSessions, 1);
+    assert.equal(agg.totalAttending, 28);
+    assert.equal(agg.totalRecorded, 33);
+    console.log('✓ [18/24] Đủ 6 trạng thái (marked/partial/missed/upcoming/moved/notTaught), due=false, absentMadeUp: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 19. Edge cases unmarkedCount & unmarkedStatus ('known' vs 'unknown')
+  // ---------------------------------------------------------------------------
+  {
+    const d = '2026-12-09';
+
+    // a) expected = 0 -> unmarkedCount = 0, known
+    const caseA = aggregateCalendarSessions(
+      [{ date: d, classId: 1, shiftId: 1, sessionId: 1, state: 'missed', due: true, expected: 0, recorded: 0 }],
+      d,
+      '1'
+    );
+    assert.equal(caseA.unmarkedCount, 0);
+    assert.equal(caseA.unmarkedStatus, 'known');
+
+    // b) expected = null -> unmarkedCount = 0, unknown (tuyệt đối không +1)
+    const caseB = aggregateCalendarSessions(
+      [{ date: d, classId: 2, shiftId: 1, sessionId: 2, state: 'missed', due: true, expected: null, recorded: null }],
+      d,
+      '1'
+    );
+    assert.equal(caseB.unmarkedCount, 0, 'Không được gán +1 khi expected = null');
+    assert.equal(caseB.unmarkedStatus, 'unknown');
+
+    // c) partial với expected === recorded -> unmarkedCount = 0, known (tuyệt đối không +1)
+    const caseC = aggregateCalendarSessions(
+      [
+        {
+          date: d,
+          classId: 3,
+          shiftId: 1,
+          sessionId: 3,
+          state: 'partial',
+          due: true,
+          present: 12,
+          absent: 0,
+          expected: 12,
+          recorded: 12,
+        },
+      ],
+      d,
+      '1'
+    );
+    assert.equal(caseC.unmarkedCount, 0, 'Không được gán +1 khi diff = 0');
+    assert.equal(caseC.unmarkedStatus, 'known');
+
+    // d) real missed contract: due=true, sessionId=null, present=0, absent=0, makeup=0, expected=14, recorded=null -> 14 / known
+    const caseD = aggregateCalendarSessions(
+      [
+        {
+          date: d,
+          classId: 4,
+          shiftId: 1,
+          sessionId: null,
+          state: 'missed',
+          due: true,
+          present: 0,
+          absent: 0,
+          makeup: 0,
+          expected: 14,
+          recorded: null,
+        },
+      ],
+      d,
+      '1'
+    );
+    assert.equal(caseD.unmarkedCount, 14);
+    assert.equal(caseD.unmarkedStatus, 'known');
+
+    // e) evaluateReconciliation không được phép kết luận 'matched' khi unmarkedStatus === 'unknown'
+    const evalUnknown = evaluateReconciliation({
+      actualAttending: 0,
+      actualAbsent: 0,
+      branch: { attendanceBranchId: '1' },
+      savedSnapshot: caseB,
+    });
+    assert.equal(evalUnknown.status, 'incomplete_attendance');
+    assert.equal(evalUnknown.statusLabel, 'Chưa xác định số chưa ĐD');
+    console.log('✓ [19/24] Edge cases unmarkedCount & unmarkedStatus (known vs unknown, không +1 giả): PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 20. Khử trùng theo sessionId, xung đột markedAt & tách biệt slot sessionId=null
+  // ---------------------------------------------------------------------------
+  {
+    const d = '2026-12-09';
+    let conflictCount = 0;
+
+    const agg = aggregateCalendarSessions(
+      [
+        // Trùng sessionId=900 nhưng markedAt mới hơn có present ít hơn (không chọn theo recorded lớn hơn!)
+        {
+          date: d,
+          classId: 50,
+          shiftId: 1,
+          sessionId: 900,
+          state: 'marked',
+          due: true,
+          present: 25,
+          recorded: 25,
+          expected: 25,
+          markedAt: '2026-12-09T09:00:00.000Z',
+        },
+        {
+          date: d,
+          classId: 50,
+          shiftId: 1,
+          sessionId: 900,
+          state: 'marked',
+          due: true,
+          present: 19,
+          recorded: 19,
+          expected: 25,
+          markedAt: '2026-12-09T10:30:00.000Z',
+        },
+        // 2 slot khác nhau cùng classId=51, shiftId=2, đều sessionId=null (một regular missed, một extra hoặc khác khung giờ) -> không được gộp mất
+        {
+          date: d,
+          classId: 51,
+          shiftId: 2,
+          sessionId: null,
+          state: 'missed',
+          due: true,
+          isExtra: false,
+          startTime: '17:30',
+          endTime: '19:00',
+          present: 0,
+          absent: 0,
+          makeup: 0,
+          expected: 11,
+          recorded: null,
+        },
+        {
+          date: d,
+          classId: 51,
+          shiftId: 2,
+          sessionId: null,
+          state: 'upcoming',
+          due: false,
+          isExtra: true,
+          startTime: '19:15',
+          endTime: '20:45',
+          present: 0,
+          absent: 0,
+          makeup: 0,
+          expected: 9,
+          recorded: null,
+        },
+      ],
+      d,
+      '1',
+      {
+        onDuplicateConflict: () => {
+          conflictCount += 1;
+        },
+      }
+    );
+
+    assert.equal(conflictCount, 1, 'Phải phát hiện và log xung đột duplicate sessionId');
+    assert.equal(agg.present, 19, 'Phải ưu tiên bản ghi có markedAt mới hơn (19) thay vì recorded lớn hơn (25)');
+    assert.equal(agg.dueSessions, 2, 'Slot sessionId=null missed + sessionId=900 phải đều được giữ');
+    assert.equal(agg.missedSessions, 1);
+    assert.equal(agg.unmarkedCount, 11);
+    assert.equal(agg.upcomingSessions, 1, 'Slot sessionId=null upcoming không bị gộp mất');
+    console.log('✓ [20/24] Khử trùng sessionId, ưu tiên markedAt & bảo toàn slot sessionId=null: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 21. Kiểm tra hợp đồng JSON calendar (ngày rỗng hợp lệ vs payload sai cấu trúc/HTML)
+  // ---------------------------------------------------------------------------
+  {
+    let mode: 'valid_data' | 'valid_empty' | 'missing_classes' | 'array' | 'html_200' = 'valid_data';
+
+    const mockFetch: typeof fetch = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/login')) {
+        return new Response(JSON.stringify({ data: { id: 1, username: 'admin' } }), {
+          status: 200,
+          headers: { 'set-cookie': 'sid=ok; Path=/' },
+        });
+      }
+      if (url.includes('/api/class-sessions/calendar')) {
+        if (mode === 'valid_data') {
+          return new Response(
+            JSON.stringify({
+              data: {
+                classes: [{ classId: 1 }],
+                sessions: [
+                  {
+                    date: '2026-12-09',
+                    classId: 1,
+                    shiftId: 1,
+                    sessionId: 701,
+                    state: 'marked',
+                    due: true,
+                    present: 42,
+                    makeup: 3,
+                    supplementary: 2,
+                    absent: 1,
+                    expected: 46,
+                    recorded: 46,
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (mode === 'valid_empty') {
+          return new Response(JSON.stringify({ data: { classes: [], sessions: [] } }), { status: 200 });
+        }
+        if (mode === 'missing_classes') {
+          return new Response(JSON.stringify({ data: { sessions: [] } }), { status: 200 });
+        }
+        if (mode === 'array') {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response('<html><body>The page could not be found</body></html>', { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const connector = new VietBacConnectorService({
+      customFetch: mockFetch,
+      skipDiskLoad: true,
+      enableStructuredLogs: false,
+    });
+    connector.updateConfig({
+      apiUrl: 'https://app.giaoducvietbac.edu.vn',
+      username: 'admin',
+      password: 'pwd',
+      syncIntervalSec: 60,
+    });
+
+    // Ngày chưa từng có cache trả về { classes: [], sessions: [] } -> hợp lệ với 0
+    mode = 'valid_empty';
+    const emptyRes = await connector.syncBranchAttendance({
+      branchCode: 'chan-mong',
+      branchName: 'Chân Mộng',
+      attendanceBranchId: '9',
+      reportDate: '2026-12-09',
+      forceRefresh: true,
+    });
+    assert.equal(emptyRes.status, 'synced');
+    assert.equal(emptyRes.record?.totalRecorded, 0);
+
+    // Chưa có cache mà trả về missing_classes -> error (record: null), không cache 0
+    mode = 'missing_classes';
+    const malformedUncached = await connector.syncBranchAttendance({
+      branchCode: 'quang-vinh',
+      branchName: 'Quang Vinh',
+      attendanceBranchId: '10',
+      reportDate: '2026-12-09',
+      forceRefresh: true,
+    });
+    assert.equal(malformedUncached.status, 'error');
+    assert.equal(malformedUncached.record, null);
+
+    // Đã có dữ liệu hợp lệ (47) rồi API trả missing_classes / array / HTML 200 -> giữ stale_cache=47, không ghi đè 0
+    mode = 'valid_data';
+    const okRes = await connector.syncBranchAttendance({
+      branchCode: 'lam-thao',
+      branchName: 'Lâm Thao',
+      attendanceBranchId: '6',
+      reportDate: '2026-12-09',
+      forceRefresh: true,
+    });
+    assert.equal(okRes.status, 'synced');
+    assert.equal(okRes.record?.totalAttending, 47);
+
+    for (const badMode of ['missing_classes', 'array', 'html_200'] as const) {
+      mode = badMode;
+      const badRes = await connector.syncBranchAttendance({
+        branchCode: 'lam-thao',
+        branchName: 'Lâm Thao',
+        attendanceBranchId: '6',
+        reportDate: '2026-12-09',
+        forceRefresh: true,
+      });
+      assert.equal(badRes.status, 'stale', `Payload lỗi (${badMode}) phải fallback về stale`);
+      assert.equal(badRes.record?.dataSource, 'stale_cache');
+      assert.equal(badRes.record?.totalAttending, 47, `Không được ghi đè số 0 khi ${badMode}`);
+    }
+    console.log('✓ [21/24] Xác thực hợp đồng JSON calendar & bảo vệ cache trước payload lỗi/HTML: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 22. Cô lập cache theo attendanceBranchId, forceRefresh & monotonic syncSeq
+  // ---------------------------------------------------------------------------
+  {
+    let apiCount = 0;
+    let slowFirst = false;
+
+    const mockFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers || {}) as Record<string, string>;
+      if (url.endsWith('/api/auth/login')) {
+        return new Response(JSON.stringify({ data: { id: 1, username: 'admin' } }), {
+          status: 200,
+          headers: { 'set-cookie': 'sid=ok; Path=/' },
+        });
+      }
+      if (url.includes('/api/class-sessions/calendar')) {
+        apiCount += 1;
+        const callIndex = apiCount;
+        const branchHeader = headers['X-Branch-Id'];
+
+        if (slowFirst && callIndex === 3) {
+          await new Promise((r) => setTimeout(r, 60));
+          return new Response(
+            JSON.stringify({
+              data: {
+                classes: [],
+                sessions: [
+                  {
+                    date: '2026-12-09',
+                    classId: 1,
+                    shiftId: 1,
+                    sessionId: 801,
+                    state: 'marked',
+                    due: true,
+                    present: 11,
+                    expected: 11,
+                    recorded: 11,
+                  },
+                ],
+              },
+            }),
+            { status: 200 }
+          );
+        }
+
+        const presentVal = branchHeader === '66' ? 88 : slowFirst ? 22 : 10;
+        return new Response(
+          JSON.stringify({
+            data: {
+              classes: [],
+              sessions: [
+                {
+                  date: '2026-12-09',
+                  classId: 1,
+                  shiftId: 1,
+                  sessionId: 801,
+                  state: 'marked',
+                  due: true,
+                  present: presentVal,
+                  expected: presentVal,
+                  recorded: presentVal,
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const connector = new VietBacConnectorService({
+      customFetch: mockFetch,
+      skipDiskLoad: true,
+      enableStructuredLogs: false,
+    });
+    connector.updateConfig({
+      apiUrl: 'https://app.giaoducvietbac.edu.vn',
+      username: 'admin',
+      password: 'pwd',
+      syncIntervalSec: 60,
+    });
+
+    // Lần 1 với attendanceBranchId = '6' -> present = 10
+    const b6 = await connector.syncBranchAttendance({
+      branchCode: 'lam-thao',
+      attendanceBranchId: '6',
+      reportDate: '2026-12-09',
+      forceRefresh: false,
+    });
+    assert.equal(b6.record?.present, 10);
+    assert.equal(apiCount, 1);
+
+    // Đổi attendanceBranchId = '66' (cùng branchCode & reportDate) -> KHÔNG được lấy cache của '6'
+    const b66 = await connector.syncBranchAttendance({
+      branchCode: 'lam-thao',
+      attendanceBranchId: '66',
+      reportDate: '2026-12-09',
+      forceRefresh: false,
+    });
+    assert.equal(b66.record?.present, 88);
+    assert.equal(apiCount, 2);
+
+    // Out-of-order response check: call 3 (chậm -> 11) không được ghi đè call 4 (mới hơn -> 22)
+    slowFirst = true;
+    const pSlowOlder = connector.syncBranchAttendance({
+      branchCode: 'ha-thuong',
+      attendanceBranchId: '2',
+      reportDate: '2026-12-09',
+      forceRefresh: true,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    // Force a new distinct in-flight task by passing forceRefresh=false (ttl key) right after forceRefresh=true started
+    const pFastNewer = connector.syncBranchAttendance({
+      branchCode: 'ha-thuong',
+      attendanceBranchId: '2',
+      reportDate: '2026-12-09',
+      forceRefresh: false,
+    });
+
+    await Promise.all([pSlowOlder, pFastNewer]);
+    const finalCached = connector.getCachedRecord('2026-12-09', 'ha-thuong', '2');
+    assert.equal(
+      finalCached?.present,
+      22,
+      'Phản hồi chậm từ yêu cầu cũ hơn không được ghi đè kết quả mới hơn trong cache'
+    );
+    console.log('✓ [22/24] Cô lập cache theo attendanceBranchId & bảo vệ thứ tự syncSeq: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 23. preferLatest trong evaluateReconciliation & helper toCleanSnapshot
+  // ---------------------------------------------------------------------------
+  {
+    const savedSnapshot = aggregateCalendarSessions(
+      [
+        {
+          date: '2026-12-09',
+          classId: 1,
+          shiftId: 1,
+          sessionId: 1,
+          state: 'partial',
+          due: true,
+          present: 15,
+          absent: 2,
+          expected: 20,
+          recorded: 17,
+        },
+      ],
+      '2026-12-09',
+      '6',
+      '2026-12-09T17:00:00.000Z'
+    );
+
+    const liveAttendance = {
+      ...aggregateCalendarSessions(
+        [
+          {
+            date: '2026-12-09',
+            classId: 1,
+            shiftId: 1,
+            sessionId: 1,
+            state: 'marked',
+            due: true,
+            present: 18,
+            absent: 2,
+            expected: 20,
+            recorded: 20,
+          },
+        ],
+        '2026-12-09',
+        '6',
+        '2026-12-09T19:00:00.000Z'
+      ),
+      id: '2026-12-09_lam-thao',
+      reportDate: '2026-12-09',
+      branchCode: 'lam-thao',
+      dataSource: 'api' as const,
+      isStale: false,
+    };
+
+    const evalLatest = evaluateReconciliation({
+      actualAttending: 18,
+      actualAbsent: 2,
+      branch: { attendanceBranchId: '6' },
+      savedSnapshot,
+      liveAttendance,
+      preferLatest: true,
+    });
+    assert.equal(evalLatest.snapshotDiverged, true);
+    assert.equal(evalLatest.effectiveMetrics?.present, 18, 'preferLatest phải dùng liveAttendance');
+    assert.equal(evalLatest.status, 'matched');
+    assert.equal(savedSnapshot.present, 15, 'savedSnapshot gốc không bị biến đổi');
+
+    const cleaned = toCleanSnapshot(liveAttendance) as unknown as Record<string, unknown>;
+    assert.equal(cleaned.dataSource, undefined, 'toCleanSnapshot phải loại bỏ trường transient dataSource');
+    assert.equal(cleaned.isStale, undefined);
+    assert.equal(cleaned.unmarkedStatus, 'known');
+    console.log('✓ [23/24] evaluateReconciliation(preferLatest) & toCleanSnapshot: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 24. Đối soát chéo /api/reports/dashboard chỉ trong ngày hôm nay (giờ VN) & nhiều cơ sở
+  // ---------------------------------------------------------------------------
+  {
+    const vietnamToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(
+      new Date()
+    );
+    let dashboardCalls = 0;
+
+    const mockFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers || {}) as Record<string, string>;
+      if (url.endsWith('/api/auth/login')) {
+        return new Response(JSON.stringify({ data: { id: 1, username: 'admin' } }), {
+          status: 200,
+          headers: { 'set-cookie': 'sid=ok; Path=/' },
+        });
+      }
+      if (url.includes('/api/class-sessions/calendar')) {
+        const bId = headers['X-Branch-Id'];
+        const dateParam = new URL(url).searchParams.get('from') || vietnamToday;
+        return new Response(
+          JSON.stringify({
+            data: {
+              classes: [],
+              sessions:
+                bId === '1'
+                  ? [
+                      {
+                        date: dateParam,
+                        classId: 1,
+                        shiftId: 1,
+                        sessionId: 1001,
+                        state: 'marked',
+                        due: true,
+                        present: 100,
+                        makeup: 5,
+                        supplementary: 3,
+                        absent: 6,
+                        unreachable: 2,
+                        expected: 111,
+                        recorded: 111,
+                      },
+                    ]
+                  : [
+                      {
+                        date: dateParam,
+                        classId: 2,
+                        shiftId: 1,
+                        sessionId: 1002,
+                        state: 'marked',
+                        due: false,
+                        isExtra: true,
+                        present: 0,
+                        makeup: 4,
+                        supplementary: 6,
+                        absent: 0,
+                        expected: 4,
+                        recorded: 4,
+                      },
+                    ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/reports/dashboard')) {
+        dashboardCalls += 1;
+        return new Response(
+          JSON.stringify({
+            data: {
+              todayMarking: {
+                totals: { due: 1, marked: 1, partial: 0, missed: 0 },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const connector = new VietBacConnectorService({
+      customFetch: mockFetch,
+      skipDiskLoad: true,
+      enableStructuredLogs: false,
+    });
+    connector.updateConfig({
+      apiUrl: 'https://app.giaoducvietbac.edu.vn',
+      username: 'admin',
+      password: 'pwd',
+      syncIntervalSec: 60,
+    });
+
+    // Ngày quá khứ -> KHÔNG gọi /api/reports/dashboard
+    await connector.syncBranchAttendance({
+      branchCode: 'hung-son',
+      attendanceBranchId: '1',
+      reportDate: '2026-12-01',
+      forceRefresh: true,
+    });
+    assert.equal(dashboardCalls, 0, 'Không được gọi /api/reports/dashboard cho ngày quá khứ');
+
+    // Ngày hôm nay -> có gọi /api/reports/dashboard & đồng bộ nhiều cơ sở
+    const [r1, r2] = await Promise.all([
+      connector.syncBranchAttendance({
+        branchCode: 'hung-son',
+        attendanceBranchId: '1',
+        reportDate: vietnamToday,
+        forceRefresh: true,
+      }),
+      connector.syncBranchAttendance({
+        branchCode: 'thanh-mieu',
+        attendanceBranchId: '5',
+        reportDate: vietnamToday,
+        forceRefresh: true,
+      }),
+    ]);
+
+    assert.equal(dashboardCalls, 2);
+    assert.equal(r1.record?.totalAttending, 108);
+    assert.equal(r2.record?.totalAttending, 10);
+    assert.equal((r1.record?.totalAttending || 0) + (r2.record?.totalAttending || 0), 118);
+    console.log('✓ [24/24] Đối soát /api/reports/dashboard theo ngày VN & tổng hợp nhiều cơ sở: PASS');
+  }
+
+  console.log('\n=== TẤT CẢ 24/24 KỊCH BẢN KIỂM THỬ ĐỀU THÀNH CÔNG (100% PASS) ===');
 }
 
 runAllTests().catch((err) => {
