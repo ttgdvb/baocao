@@ -112,6 +112,20 @@ service cloud.firestore {
         (!('calculationVersion' in snap) || (snap.calculationVersion is int && snap.calculationVersion >= 1 && snap.calculationVersion <= 10));
     }
 
+    function isValidParentSignature(ps) {
+      return ps is map &&
+        ps.keys().hasOnly([
+          'signedCount',
+          'totalCount',
+          'ratePercent',
+          'note'
+        ]) &&
+        (!('signedCount' in ps) || (ps.signedCount is int && ps.signedCount >= 0 && ps.signedCount <= 50000)) &&
+        (!('totalCount' in ps) || (ps.totalCount is int && ps.totalCount >= 0 && ps.totalCount <= 50000)) &&
+        (!('ratePercent' in ps) || ps.ratePercent == null || (ps.ratePercent is number && ps.ratePercent >= 0 && ps.ratePercent <= 100)) &&
+        (!('note' in ps) || (ps.note is string && ps.note.size() >= 0 && ps.note.size() <= 300));
+    }
+
     function isValidClassIncidentReport(rep) {
       return rep is map &&
         rep.keys().hasAll([
@@ -124,6 +138,7 @@ service cloud.firestore {
           'summary',
           'classRows',
           'incidents',
+          'parentSignature',
           'boardSupportRequests'
         ]) &&
         rep.summary is map &&
@@ -149,6 +164,7 @@ service cloud.firestore {
         rep.incidents is list &&
         rep.incidents.size() <= 50 &&
         (rep.incidents.size() == 0 || rep.incidents[0] is map) &&
+        (!('parentSignature' in rep) || isValidParentSignature(rep.parentSignature)) &&
         rep.boardSupportRequests is string &&
         rep.boardSupportRequests.size() >= 0 &&
         rep.boardSupportRequests.size() <= 2000;

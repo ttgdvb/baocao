@@ -61,7 +61,7 @@
         },
         "classIncidentReport": {
           "type": "object",
-          "description": "Báo cáo hằng ngày của quản lý cơ sở gồm thống kê sự vụ (mới/đang xử lý/quá hạn/đã xong), tình hình từng lớp (lấy sĩ số từ app) và chi tiết các sự vụ kèm đề xuất phương án xử lý."
+          "description": "Báo cáo hằng ngày của quản lý cơ sở gồm thống kê sự vụ (mới/đang xử lý/quá hạn/đã xong), tình hình từng lớp (lấy sĩ số từ app), chi tiết các sự vụ kèm đề xuất phương án xử lý, tỉ lệ chữ ký phụ huynh toàn trung tâm và đề xuất BGĐ."
         },
         "generalNotes": {
           "type": "string",

@@ -8,6 +8,7 @@ import {
   ClassIncidentItem,
   ClassIncidentReport,
   ClassIncidentStatus,
+  ParentSignatureMetrics,
   computeClassIncidentSummary,
   formatDateVN,
   getEffectiveIncidentStatus,
@@ -19,6 +20,7 @@ import {
   ClipboardList,
   Clock,
   Info,
+  PenTool,
   Plus,
   RotateCcw,
   ShieldAlert,
@@ -149,6 +151,58 @@ export const ClassIncidentReportSection: React.FC<ClassIncidentReportSectionProp
       incidents: value.incidents.filter((item) => item.id !== id),
     });
   };
+
+  const handleParentSignatureChange = (
+    field: 'signedCount' | 'totalCount' | 'ratePercent' | 'note',
+    rawVal: string
+  ) => {
+    const current: ParentSignatureMetrics = value.parentSignature || { ratePercent: null };
+    const next: ParentSignatureMetrics = { ...current };
+
+    if (field === 'note') {
+      next.note = rawVal;
+    } else if (field === 'signedCount' || field === 'totalCount') {
+      if (rawVal.trim() === '') {
+        delete next[field];
+      } else {
+        const parsed = Math.max(0, Math.min(50000, parseInt(rawVal, 10) || 0));
+        next[field] = parsed;
+      }
+      if (
+        typeof next.signedCount === 'number' &&
+        typeof next.totalCount === 'number' &&
+        next.totalCount > 0
+      ) {
+        next.ratePercent = Math.min(
+          100,
+          Math.max(0, Math.round((next.signedCount / next.totalCount) * 1000) / 10)
+        );
+      } else if (next.signedCount === undefined && next.totalCount === undefined) {
+        next.ratePercent = null;
+      }
+    } else if (field === 'ratePercent') {
+      if (rawVal.trim() === '') {
+        next.ratePercent = null;
+      } else {
+        const parsed = parseFloat(rawVal);
+        if (!Number.isNaN(parsed)) {
+          next.ratePercent = Math.min(100, Math.max(0, Math.round(parsed * 10) / 10));
+        }
+      }
+    }
+
+    const isEmpty =
+      next.signedCount === undefined &&
+      next.totalCount === undefined &&
+      next.ratePercent === null &&
+      !(next.note && next.note.trim());
+
+    updateReport({ parentSignature: isEmpty ? undefined : next });
+  };
+
+  const parentSig = value.parentSignature;
+  const sigRateValue =
+    parentSig && typeof parentSig.ratePercent === 'number' ? parentSig.ratePercent : null;
 
   const classNameSuggestions = Array.from(
     new Set(
@@ -974,11 +1028,111 @@ export const ClassIncidentReportSection: React.FC<ClassIncidentReportSectionProp
         )}
       </div>
 
-      {/* 4. Cuối báo cáo: Những việc cần Ban Giám đốc quyết định hoặc hỗ trợ */}
+      {/* 4. Tỉ lệ chữ ký phụ huynh toàn trung tâm / cơ sở */}
+      <div className="pt-3 border-t border-slate-200 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+              <PenTool className="w-3.5 h-3.5 text-blue-900" />
+              <span>4. Tỉ lệ chữ ký phụ huynh cả trung tâm</span>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Nhập số đã ký / tổng số cần ký để tự tính tỉ lệ %, hoặc nhập trực tiếp tỉ lệ % chữ ký phụ huynh trong ngày.
+            </p>
+          </div>
+          {sigRateValue !== null && (
+            <span
+              className={`font-mono text-xs font-bold px-2.5 py-1 rounded-md border ${
+                sigRateValue >= 90
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : sigRateValue >= 75
+                  ? 'bg-amber-50 text-amber-900 border-amber-200'
+                  : 'bg-red-50 text-red-900 border-red-200'
+              }`}
+            >
+              Đạt {sigRateValue}%
+            </span>
+          )}
+        </div>
+
+        <div className="p-3 bg-white border border-slate-200 rounded-lg space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Số đã có chữ ký PH
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                max={50000}
+                value={parentSig?.signedCount ?? ''}
+                onChange={(e) => handleParentSignatureChange('signedCount', e.target.value)}
+                placeholder="VD: 142"
+                className="min-h-[38px] w-full text-sm font-mono font-semibold border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Tổng số cần ký
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                max={50000}
+                value={parentSig?.totalCount ?? ''}
+                onChange={(e) => handleParentSignatureChange('totalCount', e.target.value)}
+                placeholder="VD: 150"
+                className="min-h-[38px] w-full text-sm font-mono font-semibold border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Tỉ lệ chữ ký cả trung tâm (%)
+              </label>
+              <div className="relative">
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  step="0.1"
+                  min={0}
+                  max={100}
+                  value={sigRateValue ?? ''}
+                  onChange={(e) => handleParentSignatureChange('ratePercent', e.target.value)}
+                  placeholder="VD: 94.7"
+                  className="min-h-[38px] w-full text-sm font-mono font-bold border border-blue-300 rounded-lg px-2.5 pr-8 py-1.5 bg-blue-50/40 text-blue-950 focus:outline-none focus:border-blue-800"
+                />
+                <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-mono font-semibold text-slate-500">
+                  %
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-medium text-slate-700 mb-1">
+              Ghi chú chữ ký phụ huynh (nếu có)
+            </label>
+            <input
+              type="text"
+              value={parentSig?.note ?? ''}
+              onChange={(e) => handleParentSignatureChange('note', e.target.value)}
+              maxLength={300}
+              placeholder="VD: Còn 8 HS chưa có chữ ký ở lớp Toán 8A, GV đã nhắn nhắc phụ huynh..."
+              className="w-full text-xs sm:text-sm border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50/50 focus:bg-white text-slate-900 focus:outline-none focus:border-blue-800"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 5. Cuối báo cáo: Những việc cần Ban Giám đốc quyết định hoặc hỗ trợ */}
       <div className="pt-2 border-t border-slate-200">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-1">
           <label className="block text-xs font-semibold text-slate-800">
-            4. Những việc cần Ban Giám đốc quyết định hoặc hỗ trợ (Cuối báo cáo sự vụ)
+            5. Những việc cần Ban Giám đốc quyết định hoặc hỗ trợ (Cuối báo cáo sự vụ)
           </label>
           {onHasUrgentIssueChange && (
             <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer py-0.5">

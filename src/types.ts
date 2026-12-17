@@ -124,10 +124,18 @@ export interface ClassIncidentSummaryCounts {
   resolvedCount: number;
 }
 
+export interface ParentSignatureMetrics {
+  signedCount?: number;
+  totalCount?: number;
+  ratePercent: number | null;
+  note?: string;
+}
+
 export interface ClassIncidentReport {
   summary: ClassIncidentSummaryCounts;
   classRows: ClassDailyStatusRow[];
   incidents: ClassIncidentItem[];
+  parentSignature?: ParentSignatureMetrics;
   boardSupportRequests: string;
 }
 
@@ -954,6 +962,24 @@ export function validateClassIncidentReport(
       }
     }
   }
+
+  const ps = report.parentSignature;
+  if (ps) {
+    if (
+      typeof ps.signedCount === 'number' &&
+      typeof ps.totalCount === 'number' &&
+      ps.signedCount > ps.totalCount
+    ) {
+      return 'Tỉ lệ chữ ký phụ huynh: Số đã có chữ ký không được lớn hơn tổng số cần ký.';
+    }
+    if (
+      typeof ps.ratePercent === 'number' &&
+      (!Number.isFinite(ps.ratePercent) || ps.ratePercent < 0 || ps.ratePercent > 100)
+    ) {
+      return 'Tỉ lệ chữ ký phụ huynh phải nằm trong khoảng từ 0% đến 100%.';
+    }
+  }
+
   return null;
 }
 
@@ -1042,10 +1068,56 @@ export function sanitizeClassIncidentReport(
 
   const summary = computeClassIncidentSummary(cleanIncidents, reportDate);
 
+  let cleanParentSignature: ParentSignatureMetrics | undefined;
+  const rawPs = report.parentSignature;
+  if (rawPs) {
+    const hasSigned =
+      typeof rawPs.signedCount === 'number' &&
+      Number.isFinite(rawPs.signedCount) &&
+      rawPs.signedCount >= 0;
+    const hasTotal =
+      typeof rawPs.totalCount === 'number' &&
+      Number.isFinite(rawPs.totalCount) &&
+      rawPs.totalCount >= 0;
+    const signedCount = hasSigned
+      ? Math.max(0, Math.min(50000, Math.round(rawPs.signedCount!)))
+      : undefined;
+    const totalCount = hasTotal
+      ? Math.max(0, Math.min(50000, Math.round(rawPs.totalCount!)))
+      : undefined;
+
+    let ratePercent: number | null = null;
+    if (signedCount !== undefined && totalCount !== undefined && totalCount > 0) {
+      ratePercent = Math.min(100, Math.max(0, Math.round((signedCount / totalCount) * 1000) / 10));
+    } else if (
+      typeof rawPs.ratePercent === 'number' &&
+      Number.isFinite(rawPs.ratePercent)
+    ) {
+      ratePercent = Math.min(100, Math.max(0, Math.round(rawPs.ratePercent * 10) / 10));
+    }
+
+    const cleanNote = String(rawPs.note || '').trim().slice(0, 300);
+
+    if (
+      signedCount !== undefined ||
+      totalCount !== undefined ||
+      ratePercent !== null ||
+      cleanNote !== ''
+    ) {
+      cleanParentSignature = {
+        ratePercent,
+        ...(signedCount !== undefined ? { signedCount } : {}),
+        ...(totalCount !== undefined ? { totalCount } : {}),
+        ...(cleanNote !== '' ? { note: cleanNote } : {}),
+      };
+    }
+  }
+
   return {
     summary,
     classRows: cleanClassRows,
     incidents: cleanIncidents,
+    ...(cleanParentSignature ? { parentSignature: cleanParentSignature } : {}),
     boardSupportRequests: String(report.boardSupportRequests || '').trim().slice(0, 2000),
   };
 }

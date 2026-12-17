@@ -284,6 +284,9 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
           summary: computeClassIncidentSummary(loadedIncidents, selectedDate),
           classRows: mergedRows,
           incidents: loadedIncidents,
+          ...(existingReport.classIncidentReport.parentSignature
+            ? { parentSignature: existingReport.classIncidentReport.parentSignature }
+            : {}),
           boardSupportRequests:
             existingReport.classIncidentReport.boardSupportRequests ||
             (hasCustomLegacyIssues ? legacyIssues : ''),
@@ -552,6 +555,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       const shouldIncludeClassIncidentReport =
         cleanClassIncidentReport.classRows.length > 0 ||
         cleanClassIncidentReport.incidents.length > 0 ||
+        Boolean(cleanClassIncidentReport.parentSignature) ||
         cleanClassIncidentReport.boardSupportRequests !== '' ||
         Boolean(existingReport?.classIncidentReport);
 

@@ -2297,6 +2297,12 @@ async function runAllTests() {
           alternativePlan: 'Họp trực tiếp đầu giờ sáng mai lúc 8h30',
         },
       ],
+      parentSignature: {
+        signedCount: 142,
+        totalCount: 150,
+        ratePercent: null,
+        note: '  Còn 8 HS chưa có chữ ký ở lớp Toán 8A  ',
+      },
       boardSupportRequests: '  Đề nghị BGĐ duyệt sửa điều hòa phòng 202  ',
     };
 
@@ -2312,7 +2318,21 @@ async function runAllTests() {
       false,
       'Không lưu trường optional rỗng lên Firestore'
     );
+    assert.equal(clean.parentSignature?.signedCount, 142);
+    assert.equal(clean.parentSignature?.totalCount, 150);
+    assert.equal(clean.parentSignature?.ratePercent, 94.7, 'Tự tính tỉ lệ chữ ký = 142/150 = 94.7%');
+    assert.equal(clean.parentSignature?.note, 'Còn 8 HS chưa có chữ ký ở lớp Toán 8A');
     assert.equal(clean.boardSupportRequests, 'Đề nghị BGĐ duyệt sửa điều hòa phòng 202');
+
+    // Validate signedCount > totalCount is rejected
+    const invalidSigErr = validateClassIncidentReport(
+      {
+        ...clean,
+        parentSignature: { signedCount: 160, totalCount: 150, ratePercent: 100 },
+      },
+      '2026-12-10'
+    );
+    assert.ok(invalidSigErr && invalidSigErr.includes('chữ ký'), 'Phải báo lỗi khi số đã ký > tổng cần ký');
 
     const recomputed = computeClassIncidentSummary(clean.incidents, '2026-12-10');
     assert.deepEqual(recomputed, {
@@ -2321,7 +2341,7 @@ async function runAllTests() {
       overdueCount: 1,
       resolvedCount: 0,
     });
-    console.log('✓ [28/28] Chuẩn hóa ClassIncidentReport & tính thống kê sự vụ: PASS');
+    console.log('✓ [28/28] Chuẩn hóa ClassIncidentReport, tỉ lệ chữ ký PH & tính thống kê sự vụ: PASS');
   }
 
   console.log('\n=== TẤT CẢ 28/28 KỊCH BẢN KIỂM THỬ ĐỀU THÀNH CÔNG (100% PASS) ===');

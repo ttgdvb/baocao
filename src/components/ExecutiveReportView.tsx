@@ -730,6 +730,10 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   let sysIncOverdue = 0;
   let sysIncResolved = 0;
   let sysIncUrgent = 0;
+  let sysSigSignedSum = 0;
+  let sysSigTotalSum = 0;
+  let sysSigDirectOnlyCount = 0;
+  const sysSigRates: number[] = [];
 
   for (const r of orderedSubmittedReports) {
     const cir = r.classIncidentReport;
@@ -737,6 +741,7 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     const hasContent =
       (cir.classRows && cir.classRows.length > 0) ||
       (cir.incidents && cir.incidents.length > 0) ||
+      Boolean(cir.parentSignature) ||
       Boolean(cir.boardSupportRequests && cir.boardSupportRequests.trim() !== '');
     if (!hasContent) continue;
 
@@ -746,6 +751,24 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
     sysIncOverdue += sum.overdueCount;
     sysIncResolved += sum.resolvedCount;
     sysIncUrgent += (cir.incidents || []).filter((i) => i.isUrgentEscalation).length;
+
+    const ps = cir.parentSignature;
+    if (ps) {
+      if (
+        typeof ps.signedCount === 'number' &&
+        typeof ps.totalCount === 'number' &&
+        ps.totalCount > 0
+      ) {
+        sysSigSignedSum += ps.signedCount;
+        sysSigTotalSum += ps.totalCount;
+        sysSigRates.push(
+          Math.min(100, Math.max(0, Math.round((ps.signedCount / ps.totalCount) * 1000) / 10))
+        );
+      } else if (typeof ps.ratePercent === 'number') {
+        sysSigDirectOnlyCount += 1;
+        sysSigRates.push(ps.ratePercent);
+      }
+    }
 
     branchClassIncidentSections.push({
       branchCode: r.branchCode,
@@ -758,6 +781,13 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const totalSystemClassIncidents =
     sysIncNew + sysIncInProgress + sysIncOverdue + sysIncResolved;
 
+  const systemSignatureRate: number | null =
+    sysSigTotalSum > 0 && sysSigDirectOnlyCount === 0
+      ? Math.round((sysSigSignedSum / sysSigTotalSum) * 1000) / 10
+      : sysSigRates.length > 0
+      ? Math.round((sysSigRates.reduce((a, b) => a + b, 0) / sysSigRates.length) * 10) / 10
+      : null;
+
   const buildClassIncidentCopyLines = (): string[] => {
     if (branchClassIncidentSections.length === 0) {
       return [
@@ -765,16 +795,45 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       ];
     }
 
+    const sigSummaryPart =
+      systemSignatureRate !== null
+        ? ` | Tỉ lệ chữ ký PH toàn hệ thống: ${systemSignatureRate}%${
+            sysSigTotalSum > 0 && sysSigDirectOnlyCount === 0
+              ? ` (${formatNumberVN(sysSigSignedSum)}/${formatNumberVN(sysSigTotalSum)})`
+              : ''
+          }`
+        : '';
+
     const lines: string[] = [
       `Tổng hợp sự vụ toàn hệ thống: Mới: ${sysIncNew} | Đang xử lý: ${sysIncInProgress} | Quá hạn: ${sysIncOverdue} | Đã xong: ${sysIncResolved} (Tổng: ${totalSystemClassIncidents}${
         sysIncUrgent > 0 ? `, Khẩn 2h/An toàn: ${sysIncUrgent}` : ''
-      }).`,
+      })${sigSummaryPart}.`,
     ];
 
     for (const sec of branchClassIncidentSections) {
+      const ps = sec.report.parentSignature;
+      const psLabel =
+        ps && typeof ps.ratePercent === 'number'
+          ? `, Chữ ký PH: ${ps.ratePercent}%${
+              typeof ps.signedCount === 'number' && typeof ps.totalCount === 'number'
+                ? ` (${ps.signedCount}/${ps.totalCount})`
+                : ''
+            }`
+          : '';
       lines.push(
-        `• Cơ sở ${sec.branchName} [Mới: ${sec.summary.newCount}, Đang XL: ${sec.summary.inProgressCount}, Quá hạn: ${sec.summary.overdueCount}, Đã xong: ${sec.summary.resolvedCount}]:`
+        `• Cơ sở ${sec.branchName} [Mới: ${sec.summary.newCount}, Đang XL: ${sec.summary.inProgressCount}, Quá hạn: ${sec.summary.overdueCount}, Đã xong: ${sec.summary.resolvedCount}${psLabel}]:`
       );
+      if (ps && (typeof ps.ratePercent === 'number' || ps.note)) {
+        lines.push(
+          `  Tỉ lệ chữ ký phụ huynh cả trung tâm: ${
+            typeof ps.ratePercent === 'number' ? `${ps.ratePercent}%` : 'Chưa nhập %'
+          }${
+            typeof ps.signedCount === 'number' && typeof ps.totalCount === 'number'
+              ? ` (${formatNumberVN(ps.signedCount)}/${formatNumberVN(ps.totalCount)})`
+              : ''
+          }${ps.note ? ` — Ghi chú: ${ps.note}` : ''}`
+        );
+      }
       if (sec.report.classRows.length > 0) {
         lines.push('  Tình hình các lớp:');
         for (const row of sec.report.classRows) {
@@ -2059,8 +2118,8 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
             </p>
           ) : (
             <div className="space-y-4">
-              {/* System-wide 4-count summary strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center font-sans">
+              {/* System-wide 5-card summary strip (4 incident counts + parent signature rate) */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center font-sans">
                 <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
                   <div className="text-[11px] text-slate-600">Sự vụ mới</div>
                   <div className="font-mono font-bold text-base text-blue-900">{sysIncNew}</div>
@@ -2087,6 +2146,17 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                     {sysIncResolved}
                   </div>
                 </div>
+                <div className="col-span-2 sm:col-span-1 bg-blue-50/70 border border-blue-200 rounded-lg px-2.5 py-2">
+                  <div className="text-[11px] text-blue-900 font-medium">Tỉ lệ chữ ký PH</div>
+                  <div className="font-mono font-bold text-base text-blue-950">
+                    {systemSignatureRate !== null ? `${systemSignatureRate}%` : '—'}
+                  </div>
+                  {sysSigTotalSum > 0 && sysSigDirectOnlyCount === 0 && (
+                    <div className="text-[10px] font-mono text-blue-800">
+                      ({formatNumberVN(sysSigSignedSum)}/{formatNumberVN(sysSigTotalSum)})
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Per-branch separated sections */}
@@ -2100,6 +2170,16 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                       Cơ sở {sec.branchName}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-sans">
+                      {sec.report.parentSignature &&
+                        typeof sec.report.parentSignature.ratePercent === 'number' && (
+                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-950 border border-indigo-200 font-semibold font-mono">
+                            Chữ ký PH: {sec.report.parentSignature.ratePercent}%
+                            {typeof sec.report.parentSignature.signedCount === 'number' &&
+                            typeof sec.report.parentSignature.totalCount === 'number'
+                              ? ` (${sec.report.parentSignature.signedCount}/${sec.report.parentSignature.totalCount})`
+                              : ''}
+                          </span>
+                        )}
                       <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-200 font-semibold">
                         Mới: {sec.summary.newCount}
                       </span>
@@ -2120,6 +2200,35 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
                       </span>
                     </div>
                   </div>
+
+                  {/* Parent signature rate detail line */}
+                  {sec.report.parentSignature && (
+                    <div className="p-2.5 bg-blue-50/50 border border-blue-200/80 rounded-md font-document text-xs sm:text-sm text-slate-900 flex flex-wrap items-baseline justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-blue-950">
+                          Tỉ lệ chữ ký phụ huynh cả trung tâm:
+                        </span>{' '}
+                        <span className="font-mono font-bold text-blue-950">
+                          {typeof sec.report.parentSignature.ratePercent === 'number'
+                            ? `${sec.report.parentSignature.ratePercent}%`
+                            : '—'}
+                        </span>
+                        {typeof sec.report.parentSignature.signedCount === 'number' &&
+                          typeof sec.report.parentSignature.totalCount === 'number' && (
+                            <span className="text-slate-700 font-mono text-xs ml-1.5">
+                              ({formatNumberVN(sec.report.parentSignature.signedCount)}/
+                              {formatNumberVN(sec.report.parentSignature.totalCount)} phiếu/bài)
+                            </span>
+                          )}
+                      </div>
+                      {sec.report.parentSignature.note && (
+                        <div className="text-slate-700 text-xs">
+                          <span className="font-semibold">Ghi chú:</span>{' '}
+                          {sec.report.parentSignature.note}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Per-class daily status table */}
                   {sec.report.classRows.length > 0 && (
