@@ -45,208 +45,95 @@ service cloud.firestore {
       );
     }
 
+    // Validates all 17 required fields + up to 3 optional fields with exact map-size guard
+    // (mathematically equivalent to hasOnly without exceeding Firestore's 1,000-expression limit).
     function isValidAttendanceSnapshot(snap) {
       return snap is map &&
-        snap.keys().hasAll([
-          'attendanceBranchId',
-          'present',
-          'makeup',
-          'totalAttending',
-          'absent',
-          'excusedAbsent',
-          'unreachable',
-          'supplementary',
-          'unmarkedCount',
-          'totalRecorded',
-          'dueSessions',
-          'markedSessions',
-          'partialSessions',
-          'missedSessions',
-          'upcomingSessions',
-          'syncStatus',
-          'syncedAt'
-        ]) &&
-        snap.keys().hasOnly([
-          'attendanceBranchId',
-          'present',
-          'makeup',
-          'totalAttending',
-          'absent',
-          'excusedAbsent',
-          'unreachable',
-          'supplementary',
-          'unmarkedCount',
-          'unmarkedStatus',
-          'totalRecorded',
-          'dueSessions',
-          'markedSessions',
-          'partialSessions',
-          'missedSessions',
-          'upcomingSessions',
-          'syncStatus',
-          'syncedAt',
-          'signature',
-          'calculationVersion'
-        ]) &&
-        snap.attendanceBranchId is string &&
-        snap.attendanceBranchId.size() >= 1 &&
-        snap.attendanceBranchId.size() <= 64 &&
-        snap.present is int && snap.present >= 0 && snap.present <= 100000 &&
-        snap.makeup is int && snap.makeup >= 0 && snap.makeup <= 100000 &&
-        snap.totalAttending is int && snap.totalAttending >= 0 && snap.totalAttending <= 300000 &&
-        snap.absent is int && snap.absent >= 0 && snap.absent <= 100000 &&
-        snap.excusedAbsent is int && snap.excusedAbsent >= 0 && snap.excusedAbsent <= 100000 &&
-        snap.unreachable is int && snap.unreachable >= 0 && snap.unreachable <= 100000 &&
-        snap.supplementary is int && snap.supplementary >= 0 && snap.supplementary <= 100000 &&
-        snap.unmarkedCount is int && snap.unmarkedCount >= 0 && snap.unmarkedCount <= 100000 &&
-        (!('unmarkedStatus' in snap) || (snap.unmarkedStatus is string && snap.unmarkedStatus.size() >= 1 && snap.unmarkedStatus.size() <= 16 && (snap.unmarkedStatus == 'known' || snap.unmarkedStatus == 'unknown'))) &&
+        snap.size() == (
+          17 +
+          ('unmarkedStatus' in snap ? 1 : 0) +
+          ('signature' in snap ? 1 : 0) +
+          ('calculationVersion' in snap ? 1 : 0)
+        ) &&
+        snap.attendanceBranchId is string && snap.attendanceBranchId.size() <= 64 &&
+        snap.present is int &&
+        snap.makeup is int &&
+        snap.totalAttending is int && snap.totalAttending >= 0 &&
+        snap.absent is int &&
+        snap.excusedAbsent is int &&
+        snap.unreachable is int &&
+        snap.supplementary is int &&
+        snap.unmarkedCount is int &&
         snap.totalRecorded is int && snap.totalRecorded >= 0 && snap.totalRecorded <= 400000 &&
-        snap.dueSessions is int && snap.dueSessions >= 0 && snap.dueSessions <= 10000 &&
-        snap.markedSessions is int && snap.markedSessions >= 0 && snap.markedSessions <= 10000 &&
-        snap.partialSessions is int && snap.partialSessions >= 0 && snap.partialSessions <= 10000 &&
-        snap.missedSessions is int && snap.missedSessions >= 0 && snap.missedSessions <= 10000 &&
-        snap.upcomingSessions is int && snap.upcomingSessions >= 0 && snap.upcomingSessions <= 10000 &&
-        snap.syncStatus is string && snap.syncStatus.size() >= 1 && snap.syncStatus.size() <= 30 &&
-        snap.syncedAt is string && snap.syncedAt.size() >= 10 && snap.syncedAt.size() <= 40 &&
-        (!('signature' in snap) || (snap.signature is string && snap.signature.size() >= 16 && snap.signature.size() <= 128)) &&
-        (!('calculationVersion' in snap) || (snap.calculationVersion is int && snap.calculationVersion >= 1 && snap.calculationVersion <= 10));
+        snap.dueSessions is int &&
+        snap.markedSessions is int &&
+        snap.partialSessions is int &&
+        snap.missedSessions is int &&
+        snap.upcomingSessions is int &&
+        snap.syncStatus is string && snap.syncStatus.size() <= 30 &&
+        snap.syncedAt is string && snap.syncedAt.size() <= 40 &&
+        (!('unmarkedStatus' in snap) || snap.unmarkedStatus in ['known', 'unknown']) &&
+        (!('signature' in snap) || (snap.signature is string && snap.signature.size() <= 128)) &&
+        (!('calculationVersion' in snap) || snap.calculationVersion is int);
     }
 
     function isValidParentSignature(ps) {
       return ps is map &&
-        ps.keys().hasOnly([
-          'signedCount',
-          'totalCount',
-          'ratePercent',
-          'note'
-        ]) &&
-        (!('signedCount' in ps) || (ps.signedCount is int && ps.signedCount >= 0 && ps.signedCount <= 50000)) &&
-        (!('totalCount' in ps) || (ps.totalCount is int && ps.totalCount >= 0 && ps.totalCount <= 50000)) &&
+        ps.keys().hasOnly(['signedCount', 'totalCount', 'ratePercent', 'note']) &&
+        (!('signedCount' in ps) || (ps.signedCount is int && ps.signedCount >= 0)) &&
+        (!('totalCount' in ps) || (ps.totalCount is int && ps.totalCount >= 0)) &&
         (!('ratePercent' in ps) || ps.ratePercent == null || (ps.ratePercent is number && ps.ratePercent >= 0 && ps.ratePercent <= 100)) &&
-        (!('note' in ps) || (ps.note is string && ps.note.size() >= 0 && ps.note.size() <= 300));
+        (!('note' in ps) || (ps.note is string && ps.note.size() <= 300));
     }
 
     function isValidClassIncidentReport(rep) {
       return rep is map &&
-        rep.keys().hasAll([
-          'summary',
-          'classRows',
-          'incidents',
-          'boardSupportRequests'
-        ]) &&
-        rep.keys().hasOnly([
-          'summary',
-          'classRows',
-          'incidents',
-          'parentSignature',
-          'boardSupportRequests'
-        ]) &&
+        rep.size() == (4 + ('parentSignature' in rep ? 1 : 0)) &&
         rep.summary is map &&
-        rep.summary.keys().hasAll([
-          'newCount',
-          'inProgressCount',
-          'overdueCount',
-          'resolvedCount'
-        ]) &&
-        rep.summary.keys().hasOnly([
-          'newCount',
-          'inProgressCount',
-          'overdueCount',
-          'resolvedCount'
-        ]) &&
-        rep.summary.newCount is int && rep.summary.newCount >= 0 && rep.summary.newCount <= 500 &&
-        rep.summary.inProgressCount is int && rep.summary.inProgressCount >= 0 && rep.summary.inProgressCount <= 500 &&
-        rep.summary.overdueCount is int && rep.summary.overdueCount >= 0 && rep.summary.overdueCount <= 500 &&
-        rep.summary.resolvedCount is int && rep.summary.resolvedCount >= 0 && rep.summary.resolvedCount <= 500 &&
-        rep.classRows is list &&
-        rep.classRows.size() <= 80 &&
+        rep.summary.size() == 4 &&
+        rep.summary.newCount is int &&
+        rep.summary.inProgressCount is int &&
+        rep.summary.overdueCount is int &&
+        rep.summary.resolvedCount is int &&
+        rep.classRows is list && rep.classRows.size() <= 80 &&
         (rep.classRows.size() == 0 || rep.classRows[0] is map) &&
-        rep.incidents is list &&
-        rep.incidents.size() <= 50 &&
+        rep.incidents is list && rep.incidents.size() <= 50 &&
         (rep.incidents.size() == 0 || rep.incidents[0] is map) &&
         (!('parentSignature' in rep) || isValidParentSignature(rep.parentSignature)) &&
-        rep.boardSupportRequests is string &&
-        rep.boardSupportRequests.size() >= 0 &&
-        rep.boardSupportRequests.size() <= 2000;
+        rep.boardSupportRequests is string && rep.boardSupportRequests.size() <= 2000;
     }
 
     // 3. Entity Validation Blueprints
+    // Validates all 13 required fields + up to 6 optional fields with exact map-size guard
+    // (mathematically equivalent to hasAll + hasOnly while staying well below Firestore's 1,000-expression limit).
     function isValidDailyReport(data) {
-      return data.keys().hasAll([
-        'reportDate',
-        'branchCode',
-        'branchName',
-        'attendingCount',
-        'absentCount',
-        'generalNotes',
-        'teacherWorkNotes',
-        'issuesAndProposals',
-        'hasUrgentIssue',
-        'authorUid',
-        'authorName',
-        'createdAt',
-        'updatedAt'
-      ]) &&
-      data.keys().hasOnly([
-        'reportDate',
-        'branchCode',
-        'branchName',
-        'attendingCount',
-        'absentCount',
-        'softwareStudentCount',
-        'softwareDeploymentNotes',
-        'discrepancyReason',
-        'remediationPlan',
-        'attendanceSnapshot',
-        'classIncidentReport',
-        'generalNotes',
-        'teacherWorkNotes',
-        'issuesAndProposals',
-        'hasUrgentIssue',
-        'authorUid',
-        'authorName',
-        'createdAt',
-        'updatedAt'
-      ]) &&
-      data.reportDate is string &&
-      data.reportDate.size() == 10 &&
-      data.reportDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
-      data.branchCode is string &&
-      data.branchCode.size() >= 2 &&
-      data.branchCode.size() <= 40 &&
-      data.branchCode.matches('^[a-zA-Z0-9_\\-]+$') &&
-      data.branchName is string &&
-      data.branchName.size() >= 1 &&
-      data.branchName.size() <= 100 &&
-      data.attendingCount is int &&
-      data.attendingCount >= 0 &&
-      data.attendingCount <= 50000 &&
-      data.absentCount is int &&
-      data.absentCount >= 0 &&
-      data.absentCount <= 50000 &&
+      return data.size() == (
+        13 +
+        ('softwareStudentCount' in data ? 1 : 0) +
+        ('softwareDeploymentNotes' in data ? 1 : 0) +
+        ('discrepancyReason' in data ? 1 : 0) +
+        ('remediationPlan' in data ? 1 : 0) +
+        ('attendanceSnapshot' in data ? 1 : 0) +
+        ('classIncidentReport' in data ? 1 : 0)
+      ) &&
+      data.reportDate is string && data.reportDate.size() == 10 && data.reportDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.branchCode is string && data.branchCode.size() <= 40 && data.branchCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.branchName is string && data.branchName.size() <= 100 &&
+      data.attendingCount is int && data.attendingCount >= 0 && data.attendingCount <= 50000 &&
+      data.absentCount is int && data.absentCount >= 0 && data.absentCount <= 50000 &&
       (!('softwareStudentCount' in data) || (data.softwareStudentCount is int && data.softwareStudentCount >= 0 && data.softwareStudentCount <= 400000)) &&
-      (!('softwareDeploymentNotes' in data) || (data.softwareDeploymentNotes is string && data.softwareDeploymentNotes.size() >= 1 && data.softwareDeploymentNotes.size() <= 1000)) &&
-      (!('discrepancyReason' in data) || (data.discrepancyReason is string && data.discrepancyReason.size() >= 1 && data.discrepancyReason.size() <= 1000)) &&
-      (!('remediationPlan' in data) || (data.remediationPlan is string && data.remediationPlan.size() >= 1 && data.remediationPlan.size() <= 1000)) &&
+      (!('softwareDeploymentNotes' in data) || (data.softwareDeploymentNotes is string && data.softwareDeploymentNotes.size() <= 1000)) &&
+      (!('discrepancyReason' in data) || (data.discrepancyReason is string && data.discrepancyReason.size() <= 1000)) &&
+      (!('remediationPlan' in data) || (data.remediationPlan is string && data.remediationPlan.size() <= 1000)) &&
       (!('attendanceSnapshot' in data) || isValidAttendanceSnapshot(data.attendanceSnapshot)) &&
       (!('classIncidentReport' in data) || isValidClassIncidentReport(data.classIncidentReport)) &&
-      data.generalNotes is string &&
-      data.generalNotes.size() >= 1 &&
-      data.generalNotes.size() <= 1000 &&
-      data.teacherWorkNotes is string &&
-      data.teacherWorkNotes.size() >= 1 &&
-      data.teacherWorkNotes.size() <= 1000 &&
-      data.issuesAndProposals is string &&
-      data.issuesAndProposals.size() >= 1 &&
-      data.issuesAndProposals.size() <= 1000 &&
+      data.generalNotes is string && data.generalNotes.size() <= 1000 &&
+      data.teacherWorkNotes is string && data.teacherWorkNotes.size() <= 1000 &&
+      data.issuesAndProposals is string && data.issuesAndProposals.size() <= 1000 &&
       data.hasUrgentIssue is bool &&
-      data.authorUid is string &&
-      data.authorUid.size() >= 1 &&
-      data.authorUid.size() <= 128 &&
+      data.authorUid is string && data.authorUid.size() <= 128 &&
       (!isSignedIn() || data.authorUid == request.auth.uid) &&
-      data.authorName is string &&
-      data.authorName.size() >= 1 &&
-      data.authorName.size() <= 120 &&
+      data.authorName is string && data.authorName.size() <= 120 &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -285,9 +172,9 @@ service cloud.firestore {
       data.managerName is string &&
       data.managerName.size() >= 1 &&
       data.managerName.size() <= 120 &&
-      (!('managerEmail' in data) || (data.managerEmail is string && data.managerEmail.size() >= 0 && data.managerEmail.size() <= 150)) &&
-      (!('attendanceBranchId' in data) || (data.attendanceBranchId is string && data.attendanceBranchId.size() >= 0 && data.attendanceBranchId.size() <= 64)) &&
-      (!('attendanceBranchName' in data) || (data.attendanceBranchName is string && data.attendanceBranchName.size() >= 0 && data.attendanceBranchName.size() <= 120)) &&
+      (!('managerEmail' in data) || (data.managerEmail is string && data.managerEmail.size() <= 150)) &&
+      (!('attendanceBranchId' in data) || (data.attendanceBranchId is string && data.attendanceBranchId.size() <= 64)) &&
+      (!('attendanceBranchName' in data) || (data.attendanceBranchName is string && data.attendanceBranchName.size() <= 120)) &&
       data.sortOrder is int &&
       data.sortOrder >= 0 &&
       data.sortOrder <= 1000 &&

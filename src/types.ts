@@ -1636,28 +1636,32 @@ export function getSoftwareStudentCount(
 export function toCleanSnapshot(
   src: AttendanceSnapshot | AttendanceDailyRecord
 ): AttendanceSnapshot {
+  const safeInt = (val: unknown): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+  };
   const snap: AttendanceSnapshot = {
-    attendanceBranchId: String(src.attendanceBranchId),
-    present: Math.max(0, Math.round(src.present)),
-    makeup: Math.max(0, Math.round(src.makeup)),
-    totalAttending: Math.max(0, Math.round(src.totalAttending)),
-    absent: Math.max(0, Math.round(src.absent)),
-    excusedAbsent: Math.max(0, Math.round(src.excusedAbsent)),
-    unreachable: Math.max(0, Math.round(src.unreachable)),
-    supplementary: Math.max(0, Math.round(src.supplementary)),
-    unmarkedCount: Math.max(0, Math.round(src.unmarkedCount)),
+    attendanceBranchId: String(src.attendanceBranchId || '').trim().slice(0, 64),
+    present: safeInt(src.present),
+    makeup: safeInt(src.makeup),
+    totalAttending: safeInt(src.totalAttending),
+    absent: safeInt(src.absent),
+    excusedAbsent: safeInt(src.excusedAbsent),
+    unreachable: safeInt(src.unreachable),
+    supplementary: safeInt(src.supplementary),
+    unmarkedCount: safeInt(src.unmarkedCount),
     unmarkedStatus: src.unmarkedStatus === 'unknown' ? 'unknown' : 'known',
-    totalRecorded: Math.max(0, Math.round(src.totalRecorded)),
-    dueSessions: Math.max(0, Math.round(src.dueSessions)),
-    markedSessions: Math.max(0, Math.round(src.markedSessions)),
-    partialSessions: Math.max(0, Math.round(src.partialSessions)),
-    missedSessions: Math.max(0, Math.round(src.missedSessions)),
-    upcomingSessions: Math.max(0, Math.round(src.upcomingSessions)),
-    syncStatus: String(src.syncStatus || 'synced').slice(0, 30),
-    syncedAt: String(src.syncedAt || new Date().toISOString()).slice(0, 40),
+    totalRecorded: safeInt(src.totalRecorded),
+    dueSessions: safeInt(src.dueSessions),
+    markedSessions: safeInt(src.markedSessions),
+    partialSessions: safeInt(src.partialSessions),
+    missedSessions: safeInt(src.missedSessions),
+    upcomingSessions: safeInt(src.upcomingSessions),
+    syncStatus: String(src.syncStatus || 'synced').trim().slice(0, 30) || 'synced',
+    syncedAt: String(src.syncedAt || new Date().toISOString()).trim().slice(0, 40),
     calculationVersion:
-      typeof src.calculationVersion === 'number'
-        ? src.calculationVersion
+      typeof src.calculationVersion === 'number' && Number.isFinite(src.calculationVersion)
+        ? Math.round(src.calculationVersion)
         : CURRENT_CALCULATION_VERSION,
   };
   if (src.signature && src.signature.length >= 16) {

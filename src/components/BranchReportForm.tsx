@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { User } from 'firebase/auth';
-import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   AttendanceClassSummary,
@@ -518,6 +518,24 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         }
       }
 
+      const docId = `${selectedDate}_${branchCode}`;
+      const docRef = doc(db, 'daily_reports', docId);
+
+      // Verify authoritative remote state so concurrent/rapid submits never violate
+      // Firestore update immutability rules (createdAt / attendanceSnapshot).
+      let authoritativeExisting: DailyReport | undefined = existingReport;
+      try {
+        const remoteSnap = await getDoc(docRef);
+        if (remoteSnap.exists()) {
+          authoritativeExisting = {
+            id: remoteSnap.id,
+            ...(remoteSnap.data() as Omit<DailyReport, 'id'>),
+          };
+        }
+      } catch {
+        // Fallback to local existingReport snapshot if offline
+      }
+
       const branchName = (selectedBranchObj?.branchName || branchCode).slice(0, 100);
       const cleanSoftwareNotes = (
         softwareDeploymentNotes.trim() ||
@@ -530,15 +548,16 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         authorName.trim() || user?.displayName || 'Quản lý cơ sở'
       ).slice(0, 120);
       const effectiveAuthorUid =
-        user?.uid || existingReport?.authorUid || `reporter-${branchCode}`;
+        user?.uid || authoritativeExisting?.authorUid || `reporter-${branchCode}`;
 
-      // Section 9: Preserve original historical attendanceSnapshot if already saved on existingReport,
+      // Section 9: Preserve original historical attendanceSnapshot if already saved on existing report,
       // or attach the newly captured snapshot at submission time.
-      const snapshotToStore: AttendanceSnapshot | undefined = existingReport?.attendanceSnapshot
-        ? existingReport.attendanceSnapshot
-        : latestSynced
-        ? toCleanSnapshot(latestSynced)
-        : undefined;
+      const snapshotToStore: AttendanceSnapshot | undefined =
+        authoritativeExisting?.attendanceSnapshot
+          ? authoritativeExisting.attendanceSnapshot
+          : latestSynced && String(latestSynced.attendanceBranchId || '').trim() !== ''
+          ? toCleanSnapshot(latestSynced)
+          : undefined;
 
       // Ensure classRows reflects freshest read-only app attendance before persisting
       const mergedClassIncidentReport: ClassIncidentReport = {
@@ -557,7 +576,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         cleanClassIncidentReport.incidents.length > 0 ||
         Boolean(cleanClassIncidentReport.parentSignature) ||
         cleanClassIncidentReport.boardSupportRequests !== '' ||
-        Boolean(existingReport?.classIncidentReport);
+        Boolean(authoritativeExisting?.classIncidentReport);
 
       // Derive legacy summary fields from the unified ClassIncidentReport so there is zero duplication
       const classFacilityIncidents = cleanClassIncidentReport.incidents.filter(
@@ -583,8 +602,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         hasUrgentIssue ||
         cleanClassIncidentReport.incidents.some((i) => i.isUrgentEscalation);
 
-      const docId = `${selectedDate}_${branchCode}`;
-
       const payload: Record<string, any> = {
         reportDate: selectedDate,
         branchCode,
@@ -596,8 +613,8 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
               softwareStudentCount: snapshotToStore.totalRecorded,
               attendanceSnapshot: snapshotToStore,
             }
-          : existingReport?.softwareStudentCount !== undefined
-          ? { softwareStudentCount: existingReport.softwareStudentCount }
+          : authoritativeExisting?.softwareStudentCount !== undefined
+          ? { softwareStudentCount: authoritativeExisting.softwareStudentCount }
           : {}),
         ...(discrepancyReason.trim()
           ? { discrepancyReason: discrepancyReason.trim().slice(0, 1000) }
@@ -615,11 +632,13 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         hasUrgentIssue: effectiveHasUrgentIssue,
         authorUid: effectiveAuthorUid,
         authorName: cleanAuthorName,
-        createdAt: existingReport?.createdAt ? existingReport.createdAt : serverTimestamp(),
+        createdAt: authoritativeExisting?.createdAt
+          ? authoritativeExisting.createdAt
+          : serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
 
-      await setDoc(doc(db, 'daily_reports', docId), payload);
+      await setDoc(docRef, payload);
       setFeedbackMsg({
         type: 'success',
         text: `Đã lưu phiếu báo cáo và bản chụp đối soát cơ sở ${branchName} ngày ${formatDateVN(
@@ -630,11 +649,21 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         onSuccessSubmit();
       }
     } catch (error) {
-      handleFirestoreError(
-        error,
-        existingReport ? OperationType.UPDATE : OperationType.CREATE,
-        `daily_reports/${selectedDate}_${branchCode}`
-      );
+      const errMessage =
+        error instanceof Error ? error.message : 'Không thể lưu phiếu báo cáo lên hệ thống.';
+      setFeedbackMsg({
+        type: 'error',
+        text: `Không thể gửi báo cáo (${errMessage}). Vui lòng thử lại hoặc liên hệ Quản trị viên.`,
+      });
+      try {
+        handleFirestoreError(
+          error,
+          existingReport ? OperationType.UPDATE : OperationType.CREATE,
+          `daily_reports/${selectedDate}_${branchCode}`
+        );
+      } catch {
+        // Error details already logged to console and displayed in UI banner
+      }
     } finally {
       setIsSubmitting(false);
     }
