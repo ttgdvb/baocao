@@ -1,13 +1,18 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { User } from 'firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  AttendanceClassSummary,
   AttendanceDailyRecord,
   AttendanceSnapshot,
   BranchConfig,
+  ClassDailyStatusRow,
+  ClassIncidentReport,
   DailyReport,
+  computeClassIncidentSummary,
   evaluateReconciliation,
+  extractCarryOverIncidents,
   formatDateTimeVN,
   formatDateVN,
   formatNumberVN,
@@ -16,9 +21,12 @@ import {
   getRecalculatedSnapshotMetrics,
   getTodayISO,
   hasAttendanceChangedSinceSnapshot,
+  sanitizeClassIncidentReport,
   toCleanSnapshot,
+  validateClassIncidentReport,
 } from '../types';
 import { syncAttendanceForBranches } from '../services/attendanceApi';
+import { ClassIncidentReportSection } from './ClassIncidentReportSection';
 import {
   Check,
   FileEdit,
@@ -32,12 +40,53 @@ import {
   History,
 } from 'lucide-react';
 
+function createEmptyClassIncidentReport(): ClassIncidentReport {
+  return {
+    summary: { newCount: 0, inProgressCount: 0, overdueCount: 0, resolvedCount: 0 },
+    classRows: [],
+    incidents: [],
+    boardSupportRequests: '',
+  };
+}
+
+function mergeClassRowsWithLive(
+  existingRows: ClassDailyStatusRow[],
+  liveSummaries?: AttendanceClassSummary[]
+): ClassDailyStatusRow[] {
+  if (!liveSummaries || liveSummaries.length === 0) {
+    return existingRows;
+  }
+  const existingNoteById = new Map<string, string>();
+  const existingManualRows: ClassDailyStatusRow[] = [];
+  for (const row of existingRows || []) {
+    if (row.source === 'manual') {
+      existingManualRows.push(row);
+    } else if (row.classId) {
+      existingNoteById.set(row.classId, row.anomalyNote || '');
+    }
+  }
+
+  const appRows: ClassDailyStatusRow[] = liveSummaries.map((c) => ({
+    classId: c.classId,
+    className: c.className,
+    subjectName: c.subjectName,
+    teacherName: c.teacherName,
+    attendingCount: c.attendingCount,
+    totalStudents: c.totalStudents,
+    source: 'app',
+    anomalyNote: existingNoteById.get(c.classId) ?? '',
+  }));
+
+  return [...appRows, ...existingManualRows];
+}
+
 interface BranchReportFormProps {
   user: User | null;
   selectedDate: string;
   onDateChange: (date: string) => void;
   branches: BranchConfig[];
   reportsForDate: DailyReport[];
+  recentReports?: DailyReport[];
   attendanceByBranch: Record<string, AttendanceDailyRecord>;
   onAttendanceUpdated: (records: Record<string, AttendanceDailyRecord>) => void;
   preselectedBranchCode?: string;
@@ -50,6 +99,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
   onDateChange,
   branches,
   reportsForDate,
+  recentReports = [],
   attendanceByBranch,
   onAttendanceUpdated,
   preselectedBranchCode,
@@ -73,14 +123,15 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
   );
   const [generalNotes, setGeneralNotes] = useState<string>('Không phát sinh theo phiếu báo cáo.');
-  const [teacherWorkNotes, setTeacherWorkNotes] = useState<string>(
-    'Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.'
-  );
-  const [issuesAndProposals, setIssuesAndProposals] = useState<string>(
-    'Không có khó khăn hoặc đề xuất mới cần xử lý.'
-  );
   const [hasUrgentIssue, setHasUrgentIssue] = useState<boolean>(false);
   const [authorName, setAuthorName] = useState<string>(user?.displayName || 'Quản lý cơ sở');
+
+  // Class status & incident daily report section
+  const [classIncidentReport, setClassIncidentReport] = useState<ClassIncidentReport>(() =>
+    createEmptyClassIncidentReport()
+  );
+  const [carriedOverSourceDate, setCarriedOverSourceDate] = useState<string | null>(null);
+  const autoCarryAppliedKeyRef = useRef<string>('');
 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -203,6 +254,7 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
 
   // Populate form state when switching branch/date or loading existing report
   useEffect(() => {
+    const contextKey = `${selectedDate}_${branchCode}`;
     if (existingReport) {
       setAttendingCount(String(existingReport.attendingCount));
       setAbsentCount(String(existingReport.absentCount));
@@ -213,10 +265,39 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
           'Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.'
       );
       setGeneralNotes(existingReport.generalNotes);
-      setTeacherWorkNotes(existingReport.teacherWorkNotes);
-      setIssuesAndProposals(existingReport.issuesAndProposals);
       setHasUrgentIssue(existingReport.hasUrgentIssue);
       setAuthorName(existingReport.authorName || user?.displayName || 'Quản lý cơ sở');
+
+      const legacyIssues = (existingReport.issuesAndProposals || '').trim();
+      const hasCustomLegacyIssues =
+        Boolean(legacyIssues) &&
+        !legacyIssues.toLowerCase().includes('không có khó khăn') &&
+        !legacyIssues.toLowerCase().includes('không phát sinh');
+
+      if (existingReport.classIncidentReport) {
+        const mergedRows = mergeClassRowsWithLive(
+          existingReport.classIncidentReport.classRows || [],
+          liveRecord?.classSummaries
+        );
+        const loadedIncidents = existingReport.classIncidentReport.incidents || [];
+        setClassIncidentReport({
+          summary: computeClassIncidentSummary(loadedIncidents, selectedDate),
+          classRows: mergedRows,
+          incidents: loadedIncidents,
+          boardSupportRequests:
+            existingReport.classIncidentReport.boardSupportRequests ||
+            (hasCustomLegacyIssues ? legacyIssues : ''),
+        });
+      } else {
+        setClassIncidentReport({
+          summary: { newCount: 0, inProgressCount: 0, overdueCount: 0, resolvedCount: 0 },
+          classRows: mergeClassRowsWithLive([], liveRecord?.classSummaries),
+          incidents: [],
+          boardSupportRequests: hasCustomLegacyIssues ? legacyIssues : '',
+        });
+      }
+      setCarriedOverSourceDate(null);
+      autoCarryAppliedKeyRef.current = contextKey;
     } else {
       setAttendingCount('');
       setAbsentCount('0');
@@ -224,15 +305,95 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       setRemediationPlan('');
       setSoftwareDeploymentNotes('Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.');
       setGeneralNotes('Không phát sinh theo phiếu báo cáo.');
-      setTeacherWorkNotes('Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.');
-      setIssuesAndProposals('Không có khó khăn hoặc đề xuất mới cần xử lý.');
       setHasUrgentIssue(false);
       setAuthorName(
         user?.displayName || selectedBranchObj?.managerName || 'Quản lý cơ sở'
       );
+
+      const carry = extractCarryOverIncidents(recentReports, branchCode, selectedDate);
+      setClassIncidentReport({
+        summary: computeClassIncidentSummary(carry.incidents, selectedDate),
+        classRows: mergeClassRowsWithLive([], liveRecord?.classSummaries),
+        incidents: carry.incidents,
+        boardSupportRequests: '',
+      });
+      setCarriedOverSourceDate(carry.sourceDate);
+      autoCarryAppliedKeyRef.current = carry.incidents.length > 0 ? contextKey : '';
     }
     setFeedbackMsg(null);
   }, [branchCode, selectedDate, existingReport?.id]);
+
+  // Keep read-only app class attendance rows synced whenever liveRecord.classSummaries arrives/updates
+  const liveClassSummariesSignature = useMemo(() => {
+    const list = liveRecord?.classSummaries;
+    if (!list || list.length === 0) return '';
+    return list
+      .map(
+        (c) =>
+          `${c.classId}:${c.className}:${c.subjectName}:${c.teacherName}:${c.attendingCount}/${c.totalStudents}`
+      )
+      .join('|');
+  }, [liveRecord?.classSummaries]);
+
+  useEffect(() => {
+    if (!liveRecord?.classSummaries || liveRecord.classSummaries.length === 0) return;
+    setClassIncidentReport((prev) => ({
+      ...prev,
+      classRows: mergeClassRowsWithLive(prev.classRows, liveRecord.classSummaries),
+    }));
+  }, [liveClassSummariesSignature]);
+
+  // Detect any unresolved prior-day incidents not yet in today's report
+  const pendingCarryOver = useMemo(() => {
+    const carry = extractCarryOverIncidents(recentReports, branchCode, selectedDate);
+    const existingIds = new Set(classIncidentReport.incidents.map((i) => i.id));
+    const missing = carry.incidents.filter((i) => !existingIds.has(i.id));
+    return {
+      sourceDate: missing.length > 0 ? carry.sourceDate : null,
+      incidents: missing,
+    };
+  }, [recentReports, branchCode, selectedDate, classIncidentReport.incidents]);
+
+  // If recentReports finishes loading after mount for a brand-new report, auto-carry once
+  useEffect(() => {
+    const contextKey = `${selectedDate}_${branchCode}`;
+    if (
+      !existingReport &&
+      autoCarryAppliedKeyRef.current !== contextKey &&
+      classIncidentReport.incidents.length === 0 &&
+      pendingCarryOver.incidents.length > 0
+    ) {
+      autoCarryAppliedKeyRef.current = contextKey;
+      setClassIncidentReport((prev) => ({
+        ...prev,
+        incidents: pendingCarryOver.incidents,
+        summary: computeClassIncidentSummary(pendingCarryOver.incidents, selectedDate),
+      }));
+      setCarriedOverSourceDate(pendingCarryOver.sourceDate);
+    }
+  }, [
+    existingReport,
+    branchCode,
+    selectedDate,
+    classIncidentReport.incidents.length,
+    pendingCarryOver.incidents,
+    pendingCarryOver.sourceDate,
+  ]);
+
+  const handleImportCarryOver = () => {
+    if (pendingCarryOver.incidents.length === 0) return;
+    setClassIncidentReport((prev) => {
+      const existingIds = new Set(prev.incidents.map((i) => i.id));
+      const additions = pendingCarryOver.incidents.filter((i) => !existingIds.has(i.id));
+      const nextIncidents = [...prev.incidents, ...additions].slice(0, 50);
+      return {
+        ...prev,
+        incidents: nextIncidents,
+        summary: computeClassIncidentSummary(nextIncidents, selectedDate),
+      };
+    });
+    setCarriedOverSourceDate(pendingCarryOver.sourceDate);
+  };
 
   const parsedAttendingOrNull =
     attendingCount.trim() === '' ? null : parseInt(attendingCount, 10);
@@ -272,25 +433,14 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
     liveRecord
   );
 
-  const handleQuickPreset = (preset: 'normal' | 'software-pending' | 'has-issue') => {
+  const handleQuickPreset = (preset: 'normal' | 'software-pending') => {
     if (preset === 'normal') {
       setGeneralNotes('Không phát sinh theo phiếu báo cáo.');
-      setTeacherWorkNotes('Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.');
       setSoftwareDeploymentNotes('Đã cập nhật đầy đủ sĩ số và điểm danh học sinh trên phần mềm.');
-      setIssuesAndProposals('Không có khó khăn hoặc đề xuất mới cần xử lý.');
-      setHasUrgentIssue(false);
     } else if (preset === 'software-pending') {
       setSoftwareDeploymentNotes(
         'Đang cập nhật bổ sung hồ sơ học sinh mới phát sinh trong ngày lên phần mềm.'
       );
-    } else if (preset === 'has-issue') {
-      setHasUrgentIssue(true);
-      if (
-        issuesAndProposals === 'Không có khó khăn hoặc đề xuất mới cần xử lý.' ||
-        issuesAndProposals.includes('Tạm thời hôm nay không có')
-      ) {
-        setIssuesAndProposals('');
-      }
     }
   };
 
@@ -318,6 +468,18 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       setFeedbackMsg({
         type: 'error',
         text: 'Vui lòng nhập số học sinh nghỉ thực tế hợp lệ (từ 0 đến 50.000).',
+      });
+      return;
+    }
+
+    const incidentValidationError = validateClassIncidentReport(
+      classIncidentReport,
+      selectedDate
+    );
+    if (incidentValidationError) {
+      setFeedbackMsg({
+        type: 'error',
+        text: incidentValidationError,
       });
       return;
     }
@@ -361,13 +523,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
       const cleanGeneralNotes = (
         generalNotes.trim() || 'Không phát sinh theo phiếu báo cáo.'
       ).slice(0, 1000);
-      const cleanTeacherNotes = (
-        teacherWorkNotes.trim() ||
-        'Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.'
-      ).slice(0, 1000);
-      const cleanIssues = (
-        issuesAndProposals.trim() || 'Không có khó khăn hoặc đề xuất mới cần xử lý.'
-      ).slice(0, 1000);
       const cleanAuthorName = (
         authorName.trim() || user?.displayName || 'Quản lý cơ sở'
       ).slice(0, 120);
@@ -381,6 +536,48 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         : latestSynced
         ? toCleanSnapshot(latestSynced)
         : undefined;
+
+      // Ensure classRows reflects freshest read-only app attendance before persisting
+      const mergedClassIncidentReport: ClassIncidentReport = {
+        ...classIncidentReport,
+        classRows: mergeClassRowsWithLive(
+          classIncidentReport.classRows,
+          latestSynced?.classSummaries
+        ),
+      };
+      const cleanClassIncidentReport = sanitizeClassIncidentReport(
+        mergedClassIncidentReport,
+        selectedDate
+      );
+      const shouldIncludeClassIncidentReport =
+        cleanClassIncidentReport.classRows.length > 0 ||
+        cleanClassIncidentReport.incidents.length > 0 ||
+        cleanClassIncidentReport.boardSupportRequests !== '' ||
+        Boolean(existingReport?.classIncidentReport);
+
+      // Derive legacy summary fields from the unified ClassIncidentReport so there is zero duplication
+      const classFacilityIncidents = cleanClassIncidentReport.incidents.filter(
+        (i) => i.category === 'class_facility'
+      );
+      const cleanTeacherNotes = (
+        classFacilityIncidents.length > 0
+          ? classFacilityIncidents
+              .map(
+                (i) =>
+                  `Lớp ${i.className} (${i.studentName}): ${i.issueDescription} — Đề xuất: ${i.proposedPlan}`
+              )
+              .join('; ')
+          : 'Không phát sinh về tình hình giáo viên hoặc công việc trong ngày.'
+      ).slice(0, 1000);
+
+      const cleanIssues = (
+        cleanClassIncidentReport.boardSupportRequests ||
+        'Không có khó khăn hoặc đề xuất mới cần xử lý.'
+      ).slice(0, 1000);
+
+      const effectiveHasUrgentIssue =
+        hasUrgentIssue ||
+        cleanClassIncidentReport.incidents.some((i) => i.isUrgentEscalation);
 
       const docId = `${selectedDate}_${branchCode}`;
 
@@ -404,11 +601,14 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
         ...(remediationPlan.trim()
           ? { remediationPlan: remediationPlan.trim().slice(0, 1000) }
           : {}),
+        ...(shouldIncludeClassIncidentReport
+          ? { classIncidentReport: cleanClassIncidentReport }
+          : {}),
         softwareDeploymentNotes: cleanSoftwareNotes,
         generalNotes: cleanGeneralNotes,
         teacherWorkNotes: cleanTeacherNotes,
         issuesAndProposals: cleanIssues,
-        hasUrgentIssue,
+        hasUrgentIssue: effectiveHasUrgentIssue,
         authorUid: effectiveAuthorUid,
         authorName: cleanAuthorName,
         createdAt: existingReport?.createdAt ? existingReport.createdAt : serverTimestamp(),
@@ -1054,11 +1254,26 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
             )}
           </div>
 
+          {/* SECTION 7: BÁO CÁO TÌNH HÌNH LỚP HỌC & SỰ VỤ CỦA TỪNG LỚP */}
+          <ClassIncidentReportSection
+            reportDate={selectedDate}
+            value={classIncidentReport}
+            onChange={setClassIncidentReport}
+            liveClassSummaries={liveRecord?.classSummaries}
+            defaultOwnerName={authorName}
+            carriedOverSourceDate={carriedOverSourceDate}
+            availableCarryOverCount={pendingCarryOver.incidents.length}
+            availableCarryOverDate={pendingCarryOver.sourceDate}
+            onImportCarryOver={handleImportCarryOver}
+            hasUrgentIssue={hasUrgentIssue}
+            onHasUrgentIssueChange={setHasUrgentIssue}
+          />
+
           {/* Narrative Fields */}
           <div className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-slate-800">
-                Công việc triển khai phần mềm & Tình hình hoạt động trong ngày
+                Công việc triển khai phần mềm & Ghi chú chung cơ sở
               </h3>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
@@ -1074,13 +1289,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                   className="min-h-[34px] px-2.5 py-1 text-xs font-medium text-blue-900 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   Đang bổ sung HS lên PM
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleQuickPreset('has-issue')}
-                  className="min-h-[34px] px-2.5 py-1 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  Có vấn đề cần chỉ đạo
                 </button>
               </div>
             </div>
@@ -1111,47 +1319,6 @@ export const BranchReportForm: React.FC<BranchReportFormProps> = ({
                 maxLength={1000}
                 required
                 placeholder="Không phát sinh theo phiếu báo cáo."
-                className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Tình hình giáo viên & công việc trong ngày
-              </label>
-              <textarea
-                rows={2}
-                value={teacherWorkNotes}
-                onChange={(e) => setTeacherWorkNotes(e.target.value)}
-                maxLength={1000}
-                required
-                placeholder="Không phát sinh về tình hình giáo viên hoặc công việc trong ngày."
-                className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
-              />
-            </div>
-
-            <div>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-1.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Vấn đề khó khăn / Đề xuất cần BGĐ xử lý, chỉ đạo
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer py-1">
-                  <input
-                    type="checkbox"
-                    checked={hasUrgentIssue}
-                    onChange={(e) => setHasUrgentIssue(e.target.checked)}
-                    className="w-4 h-4 rounded border-slate-300 text-blue-800 focus:ring-blue-800"
-                  />
-                  <span>Đánh dấu cần Ban lãnh đạo xử lý / chỉ đạo</span>
-                </label>
-              </div>
-              <textarea
-                rows={2}
-                value={issuesAndProposals}
-                onChange={(e) => setIssuesAndProposals(e.target.value)}
-                maxLength={1000}
-                required
-                placeholder="Nhập khó khăn hoặc đề xuất cụ thể..."
                 className="w-full text-sm border border-slate-300 rounded-lg px-3 py-2 bg-white text-slate-900 focus:outline-none focus:border-blue-800"
               />
             </div>

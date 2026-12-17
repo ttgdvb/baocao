@@ -94,6 +94,22 @@ interface AttendanceSnapshot {
   calculationVersion?: number;
 }
 
+interface AttendanceClassSummary {
+  classId: string;
+  className: string;
+  subjectName: string;
+  teacherName: string;
+  attendingCount: number;
+  presentCount: number;
+  makeupCount: number;
+  supplementaryCount: number;
+  absentCount: number;
+  unreachableCount: number;
+  totalStudents: number;
+  sessionStates: string[];
+  shiftLabel?: string;
+}
+
 interface AttendanceDailyRecord extends AttendanceSnapshot {
   id: string;
   reportDate: string;
@@ -104,6 +120,7 @@ interface AttendanceDailyRecord extends AttendanceSnapshot {
   errorMessage?: string;
   updatedAt?: string;
   dataSource?: 'api' | 'cache' | 'stale_cache';
+  classSummaries?: AttendanceClassSummary[];
 }
 
 interface RemoteBranchItem {
@@ -145,6 +162,16 @@ interface StoredIntegrationConfig {
   lastSuccessSyncAt: string | null;
   lastErrorAt: string | null;
   lastErrorReason: string | null;
+}
+
+interface RawCalendarClass {
+  classId: number | string;
+  name?: string;
+  type?: string;
+  gradeLevel?: number | string | null;
+  subjectId?: number | string | null;
+  subjectName?: string | null;
+  teachers?: unknown[];
 }
 
 interface RawCalendarSession {
@@ -470,6 +497,175 @@ function aggregateCalendarSessions(
     syncedAt: opts.syncedAtISO || new Date().toISOString(),
     calculationVersion: CURRENT_CALCULATION_VERSION,
   };
+}
+
+function extractTeacherNamesFromClass(rawClass?: RawCalendarClass | null): string {
+  if (!rawClass) return 'Chưa phân công';
+  const rawTeachers = rawClass.teachers;
+  if (Array.isArray(rawTeachers) && rawTeachers.length > 0) {
+    const names = rawTeachers
+      .map((t) => {
+        if (typeof t === 'string') return t.trim();
+        if (t && typeof t === 'object') {
+          const obj = t as Record<string, unknown>;
+          const candidate =
+            obj.fullName || obj.name || obj.teacherName || obj.displayName || obj.username;
+          return typeof candidate === 'string' ? candidate.trim() : '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (names.length > 0) {
+      return Array.from(new Set(names)).join(', ');
+    }
+  }
+  return 'Chưa phân công';
+}
+
+function buildClassSummariesFromCalendar(
+  rawClasses: RawCalendarClass[],
+  rawSessions: RawCalendarSession[],
+  reportDate: string
+): AttendanceClassSummary[] {
+  const classInfoMap = new Map<string, RawCalendarClass>();
+  for (const c of rawClasses || []) {
+    if (!c || typeof c !== 'object' || c.classId === undefined || c.classId === null) continue;
+    classInfoMap.set(String(c.classId), c);
+  }
+
+  const dedupedMap = new Map<string, RawCalendarSession>();
+  for (const s of rawSessions || []) {
+    if (!s || typeof s !== 'object') continue;
+    const sessionDate = typeof s.date === 'string' ? s.date.slice(0, 10) : reportDate;
+    if (sessionDate !== reportDate) continue;
+
+    const hasSessionId =
+      s.sessionId !== undefined && s.sessionId !== null && String(s.sessionId).trim() !== '';
+    const classKey = s.classId !== undefined && s.classId !== null ? String(s.classId) : 'c0';
+    const shiftKey = s.shiftId !== undefined && s.shiftId !== null ? String(s.shiftId) : 's0';
+    const extraKey = s.isExtra ? 'extra' : 'regular';
+    const timeKey = `${s.startTime || ''}-${s.endTime || ''}`;
+    const stateKey = String(s.state || '').toLowerCase();
+    const movedFromKey = s.movedFrom ? JSON.stringify(s.movedFrom) : '';
+
+    const uniqueKey = hasSessionId
+      ? `sid:${sessionDate}:${String(s.sessionId).trim()}`
+      : `slot:${sessionDate}:${classKey}:${shiftKey}:${extraKey}:${timeKey}:${stateKey}:${movedFromKey}`;
+
+    if (!dedupedMap.has(uniqueKey)) {
+      dedupedMap.set(uniqueKey, s);
+    } else {
+      const prev = dedupedMap.get(uniqueKey)!;
+      if (!areSessionRecordsEquivalent(prev, s)) {
+        dedupedMap.set(uniqueKey, choosePreferredDuplicateSession(prev, s));
+      }
+    }
+  }
+
+  interface ClassAcc {
+    classId: string;
+    className: string;
+    subjectName: string;
+    teacherName: string;
+    presentCount: number;
+    makeupCount: number;
+    supplementaryCount: number;
+    absentCount: number;
+    unreachableCount: number;
+    expectedSum: number;
+    hasExpected: boolean;
+    states: Set<string>;
+    shifts: Set<string>;
+  }
+
+  const accMap = new Map<string, ClassAcc>();
+
+  for (const s of dedupedMap.values()) {
+    const state = String(s.state || '').toLowerCase();
+    if (state === 'moved' || state === 'nottaught' || state === 'not_taught') continue;
+
+    const classId =
+      s.classId !== undefined && s.classId !== null && String(s.classId).trim() !== ''
+        ? String(s.classId).trim()
+        : 'unknown';
+
+    let acc = accMap.get(classId);
+    if (!acc) {
+      const meta = classInfoMap.get(classId);
+      acc = {
+        classId,
+        className:
+          meta && typeof meta.name === 'string' && meta.name.trim()
+            ? meta.name.trim()
+            : `Lớp #${classId}`,
+        subjectName:
+          meta && typeof meta.subjectName === 'string' && meta.subjectName.trim()
+            ? meta.subjectName.trim()
+            : 'Chưa rõ môn',
+        teacherName: extractTeacherNamesFromClass(meta),
+        presentCount: 0,
+        makeupCount: 0,
+        supplementaryCount: 0,
+        absentCount: 0,
+        unreachableCount: 0,
+        expectedSum: 0,
+        hasExpected: false,
+        states: new Set<string>(),
+        shifts: new Set<string>(),
+      };
+      accMap.set(classId, acc);
+    }
+
+    if (state) acc.states.add(state);
+    if (s.startTime && s.endTime) {
+      acc.shifts.add(`${s.startTime}-${s.endTime}`);
+    } else if (s.shiftName) {
+      acc.shifts.add(String(s.shiftName));
+    }
+
+    if (state === 'marked' || state === 'partial') {
+      const p = Math.max(0, Number(s.present) || 0);
+      const m = Math.max(0, Number(s.makeup) || 0);
+      const supp = Math.max(0, Number(s.supplementary) || 0);
+      const ab = Math.max(0, Number(s.absent) || 0);
+      const unr = Math.min(ab, Math.max(0, Number(s.unreachable) || 0));
+      acc.presentCount += p;
+      acc.makeupCount += m;
+      acc.supplementaryCount += supp;
+      acc.absentCount += ab;
+      acc.unreachableCount += unr;
+    }
+
+    if (typeof s.expected === 'number' && Number.isFinite(s.expected) && s.expected >= 0) {
+      acc.expectedSum += s.expected;
+      acc.hasExpected = true;
+    }
+  }
+
+  return Array.from(accMap.values())
+    .map((acc) => {
+      const attendingCount = acc.presentCount + acc.makeupCount + acc.supplementaryCount;
+      const recordedTotal = attendingCount + acc.absentCount;
+      const totalStudents =
+        acc.hasExpected && acc.expectedSum > 0 ? acc.expectedSum : recordedTotal;
+
+      return {
+        classId: acc.classId,
+        className: acc.className,
+        subjectName: acc.subjectName,
+        teacherName: acc.teacherName,
+        attendingCount,
+        presentCount: acc.presentCount,
+        makeupCount: acc.makeupCount,
+        supplementaryCount: acc.supplementaryCount,
+        absentCount: acc.absentCount,
+        unreachableCount: acc.unreachableCount,
+        totalStudents,
+        sessionStates: Array.from(acc.states),
+        ...(acc.shifts.size > 0 ? { shiftLabel: Array.from(acc.shifts).join(', ') } : {}),
+      };
+    })
+    .sort((a, b) => a.className.localeCompare(b.className, 'vi'));
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,7 +1526,14 @@ class ServerlessVietBacService {
     }
 
     const cacheTtlMs = Math.max(15_000, (this.config.syncIntervalSec || 60) * 1000);
-    if (!forceRefresh && cached && cached.syncedAt && !cached.isStale && cached.syncStatus === 'synced') {
+    if (
+      !forceRefresh &&
+      cached &&
+      cached.syncedAt &&
+      !cached.isStale &&
+      cached.syncStatus === 'synced' &&
+      Array.isArray(cached.classSummaries)
+    ) {
       const ageMs = Date.now() - new Date(cached.syncedAt).getTime();
       if (ageMs >= 0 && ageMs < Math.min(cacheTtlMs, 45_000)) {
         const cacheHitRecord: AttendanceDailyRecord = {
@@ -1375,7 +1578,15 @@ class ServerlessVietBacService {
         });
 
         const nowISO = new Date().toISOString();
-        const { sessions: rawSessions } = this.validateCalendarPayload(data, endpoint);
+        const { classes: rawClasses, sessions: rawSessions } = this.validateCalendarPayload(
+          data,
+          endpoint
+        );
+        const classSummaries = buildClassSummariesFromCalendar(
+          rawClasses as RawCalendarClass[],
+          rawSessions,
+          reportDate
+        );
 
         this.logStructured('Request', {
           branchCode,
@@ -1431,6 +1642,7 @@ class ServerlessVietBacService {
           isStale: false,
           updatedAt: nowISO,
           dataSource: 'api',
+          classSummaries,
         };
 
         this.logStructured('AggregatedSummary', {

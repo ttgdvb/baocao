@@ -59,6 +59,10 @@
           "type": "object",
           "description": "Bản chụp dữ liệu điểm danh tự động từ phần mềm tại thời điểm gửi báo cáo"
         },
+        "classIncidentReport": {
+          "type": "object",
+          "description": "Báo cáo hằng ngày của quản lý cơ sở gồm thống kê sự vụ (mới/đang xử lý/quá hạn/đã xong), tình hình từng lớp (lấy sĩ số từ app) và chi tiết các sự vụ kèm đề xuất phương án xử lý."
+        },
         "generalNotes": {
           "type": "string",
           "description": "Tình hình chung / ghi chú hoạt động tại cơ sở",

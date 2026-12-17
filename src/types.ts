@@ -48,6 +48,22 @@ export interface AttendanceSnapshot {
   calculationVersion?: number;
 }
 
+export interface AttendanceClassSummary {
+  classId: string;
+  className: string;
+  subjectName: string;
+  teacherName: string;
+  attendingCount: number;
+  presentCount: number;
+  makeupCount: number;
+  supplementaryCount: number;
+  absentCount: number;
+  unreachableCount: number;
+  totalStudents: number;
+  sessionStates: string[];
+  shiftLabel?: string;
+}
+
 export interface AttendanceDailyRecord extends AttendanceSnapshot {
   id: string; // YYYY-MM-DD_branchCode
   reportDate: string; // YYYY-MM-DD
@@ -58,6 +74,61 @@ export interface AttendanceDailyRecord extends AttendanceSnapshot {
   errorMessage?: string;
   updatedAt?: string;
   dataSource?: 'api' | 'cache' | 'stale_cache';
+  classSummaries?: AttendanceClassSummary[];
+}
+
+export type ClassIncidentCategory =
+  | 'attendance'
+  | 'academic'
+  | 'conduct'
+  | 'parent'
+  | 'retention'
+  | 'class_facility';
+
+export type ClassIncidentStatus = 'new' | 'in_progress' | 'overdue' | 'resolved';
+
+export interface ClassDailyStatusRow {
+  classId: string;
+  className: string;
+  subjectName: string;
+  teacherName: string;
+  attendingCount: number;
+  totalStudents: number;
+  source: 'app' | 'manual';
+  anomalyNote: string;
+}
+
+export interface ClassIncidentItem {
+  id: string;
+  category: ClassIncidentCategory;
+  className: string;
+  studentName: string;
+  issueDescription: string;
+  occurrenceCount: number;
+  actionsTaken: string;
+  parentFeedback: string;
+  proposedPlan: string;
+  owner: string;
+  dueDate: string;
+  status: ClassIncidentStatus;
+  overdueReason?: string;
+  alternativePlan?: string;
+  carriedOverFromDate?: string;
+  isUrgentEscalation?: boolean;
+}
+
+export interface ClassIncidentSummaryCounts {
+  newCount: number;
+  inProgressCount: number;
+  overdueCount: number;
+  resolvedCount: number;
+}
+
+export interface ClassIncidentReport {
+  summary: ClassIncidentSummaryCounts;
+  classRows: ClassDailyStatusRow[];
+  incidents: ClassIncidentItem[];
+  boardSupportRequests: string;
 }
 
 export interface DailyReport {
@@ -72,6 +143,7 @@ export interface DailyReport {
   discrepancyReason?: string;
   remediationPlan?: string;
   attendanceSnapshot?: AttendanceSnapshot;
+  classIncidentReport?: ClassIncidentReport;
   generalNotes: string;
   teacherWorkNotes: string;
   issuesAndProposals: string;
@@ -489,6 +561,492 @@ export function aggregateCalendarSessions(
     syncStatus: 'synced',
     syncedAt: opts.syncedAtISO || new Date().toISOString(),
     calculationVersion: CURRENT_CALCULATION_VERSION,
+  };
+}
+
+function extractTeacherNamesFromClass(rawClass?: RawCalendarClass | null): string {
+  if (!rawClass) return 'Chưa phân công';
+  const rawTeachers = rawClass.teachers;
+  if (Array.isArray(rawTeachers) && rawTeachers.length > 0) {
+    const names = rawTeachers
+      .map((t) => {
+        if (typeof t === 'string') return t.trim();
+        if (t && typeof t === 'object') {
+          const obj = t as Record<string, unknown>;
+          const candidate =
+            obj.fullName || obj.name || obj.teacherName || obj.displayName || obj.username;
+          return typeof candidate === 'string' ? candidate.trim() : '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (names.length > 0) {
+      return Array.from(new Set(names)).join(', ');
+    }
+  }
+  return 'Chưa phân công';
+}
+
+/**
+ * Builds per-class attendance summaries from `/api/class-sessions/calendar` (`classes` + `sessions`)
+ * so managers see each class's name, subject, teacher, and app-sourced attending/total ratio without re-typing.
+ */
+export function buildClassSummariesFromCalendar(
+  rawClasses: RawCalendarClass[],
+  rawSessions: RawCalendarSession[],
+  reportDate: string
+): AttendanceClassSummary[] {
+  const classInfoMap = new Map<string, RawCalendarClass>();
+  for (const c of rawClasses || []) {
+    if (!c || typeof c !== 'object' || c.classId === undefined || c.classId === null) continue;
+    classInfoMap.set(String(c.classId), c);
+  }
+
+  // Deduplicate sessions for reportDate using the same key rules as aggregateCalendarSessions
+  const dedupedMap = new Map<string, RawCalendarSession>();
+  for (const s of rawSessions || []) {
+    if (!s || typeof s !== 'object') continue;
+    const sessionDate = typeof s.date === 'string' ? s.date.slice(0, 10) : reportDate;
+    if (sessionDate !== reportDate) continue;
+
+    const hasSessionId =
+      s.sessionId !== undefined && s.sessionId !== null && String(s.sessionId).trim() !== '';
+    const classKey = s.classId !== undefined && s.classId !== null ? String(s.classId) : 'c0';
+    const shiftKey = s.shiftId !== undefined && s.shiftId !== null ? String(s.shiftId) : 's0';
+    const extraKey = s.isExtra ? 'extra' : 'regular';
+    const timeKey = `${s.startTime || ''}-${s.endTime || ''}`;
+    const stateKey = String(s.state || '').toLowerCase();
+    const movedFromKey = s.movedFrom ? JSON.stringify(s.movedFrom) : '';
+
+    const uniqueKey = hasSessionId
+      ? `sid:${sessionDate}:${String(s.sessionId).trim()}`
+      : `slot:${sessionDate}:${classKey}:${shiftKey}:${extraKey}:${timeKey}:${stateKey}:${movedFromKey}`;
+
+    if (!dedupedMap.has(uniqueKey)) {
+      dedupedMap.set(uniqueKey, s);
+    } else {
+      const prev = dedupedMap.get(uniqueKey)!;
+      if (!areSessionRecordsEquivalent(prev, s)) {
+        dedupedMap.set(uniqueKey, choosePreferredDuplicateSession(prev, s));
+      }
+    }
+  }
+
+  interface ClassAcc {
+    classId: string;
+    className: string;
+    subjectName: string;
+    teacherName: string;
+    presentCount: number;
+    makeupCount: number;
+    supplementaryCount: number;
+    absentCount: number;
+    unreachableCount: number;
+    expectedSum: number;
+    hasExpected: boolean;
+    states: Set<string>;
+    shifts: Set<string>;
+  }
+
+  const accMap = new Map<string, ClassAcc>();
+
+  for (const s of dedupedMap.values()) {
+    const state = String(s.state || '').toLowerCase();
+    if (state === 'moved' || state === 'nottaught' || state === 'not_taught') continue;
+
+    const classId =
+      s.classId !== undefined && s.classId !== null && String(s.classId).trim() !== ''
+        ? String(s.classId).trim()
+        : 'unknown';
+
+    let acc = accMap.get(classId);
+    if (!acc) {
+      const meta = classInfoMap.get(classId);
+      acc = {
+        classId,
+        className:
+          meta && typeof meta.name === 'string' && meta.name.trim()
+            ? meta.name.trim()
+            : `Lớp #${classId}`,
+        subjectName:
+          meta && typeof meta.subjectName === 'string' && meta.subjectName.trim()
+            ? meta.subjectName.trim()
+            : 'Chưa rõ môn',
+        teacherName: extractTeacherNamesFromClass(meta),
+        presentCount: 0,
+        makeupCount: 0,
+        supplementaryCount: 0,
+        absentCount: 0,
+        unreachableCount: 0,
+        expectedSum: 0,
+        hasExpected: false,
+        states: new Set<string>(),
+        shifts: new Set<string>(),
+      };
+      accMap.set(classId, acc);
+    }
+
+    if (state) acc.states.add(state);
+    if (s.startTime && s.endTime) {
+      acc.shifts.add(`${s.startTime}-${s.endTime}`);
+    } else if (s.shiftName) {
+      acc.shifts.add(String(s.shiftName));
+    }
+
+    if (state === 'marked' || state === 'partial') {
+      const p = Math.max(0, Number(s.present) || 0);
+      const m = Math.max(0, Number(s.makeup) || 0);
+      const supp = Math.max(0, Number(s.supplementary) || 0);
+      const ab = Math.max(0, Number(s.absent) || 0);
+      const unr = Math.min(ab, Math.max(0, Number(s.unreachable) || 0));
+      acc.presentCount += p;
+      acc.makeupCount += m;
+      acc.supplementaryCount += supp;
+      acc.absentCount += ab;
+      acc.unreachableCount += unr;
+    }
+
+    if (typeof s.expected === 'number' && Number.isFinite(s.expected) && s.expected >= 0) {
+      acc.expectedSum += s.expected;
+      acc.hasExpected = true;
+    }
+  }
+
+  return Array.from(accMap.values())
+    .map((acc) => {
+      const attendingCount = acc.presentCount + acc.makeupCount + acc.supplementaryCount;
+      const recordedTotal = attendingCount + acc.absentCount;
+      const totalStudents =
+        acc.hasExpected && acc.expectedSum > 0 ? acc.expectedSum : recordedTotal;
+
+      return {
+        classId: acc.classId,
+        className: acc.className,
+        subjectName: acc.subjectName,
+        teacherName: acc.teacherName,
+        attendingCount,
+        presentCount: acc.presentCount,
+        makeupCount: acc.makeupCount,
+        supplementaryCount: acc.supplementaryCount,
+        absentCount: acc.absentCount,
+        unreachableCount: acc.unreachableCount,
+        totalStudents,
+        sessionStates: Array.from(acc.states),
+        ...(acc.shifts.size > 0 ? { shiftLabel: Array.from(acc.shifts).join(', ') } : {}),
+      };
+    })
+    .sort((a, b) => a.className.localeCompare(b.className, 'vi'));
+}
+
+export interface ClassIncidentCategoryMeta {
+  key: ClassIncidentCategory;
+  label: string;
+  shortLabel: string;
+  guideline: string;
+  quickPresets: string[];
+}
+
+export const CLASS_INCIDENT_CATEGORIES: ClassIncidentCategoryMeta[] = [
+  {
+    key: 'attendance',
+    label: 'Chuyên cần',
+    shortLabel: 'Chuyên cần',
+    guideline:
+      'Báo ngay trong ngày các trường hợp nghỉ không phép; nghỉ từ 3 buổi liên tiếp; nghỉ từ 3 buổi trong tháng; nghỉ quá 7 ngày chưa học bù; đi muộn, về sớm từ 3 lần trong tháng.',
+    quickPresets: [
+      'Nghỉ không phép (báo trong ngày)',
+      'Nghỉ từ 3 buổi liên tiếp',
+      'Nghỉ từ 3 buổi trong tháng',
+      'Nghỉ quá 7 ngày chưa học bù',
+      'Đi muộn / về sớm từ 3 lần trong tháng',
+    ],
+  },
+  {
+    key: 'academic',
+    label: 'Học tập',
+    shortLabel: 'Học tập',
+    guideline:
+      'Báo quá 2 buổi chưa có chữ ký phụ huynh; không làm bài tập từ 2 buổi liên tiếp; học sinh điểm kém, sa sút hoặc không theo kịp lớp (báo sau bài kiểm tra hoặc ngay khi GV phát hiện).',
+    quickPresets: [
+      'Quá 2 buổi chưa có chữ ký phụ huynh',
+      'Không làm bài tập từ 2 buổi liên tiếp',
+      'Điểm kém / sa sút sau bài kiểm tra',
+      'Không theo kịp chương trình lớp',
+    ],
+  },
+  {
+    key: 'conduct',
+    label: 'Ý thức',
+    shortLabel: 'Ý thức',
+    guideline: 'Báo các trường hợp vi phạm nền nếp nặng hoặc lặp lại nhiều lần.',
+    quickPresets: [
+      'Vi phạm nền nếp nặng',
+      'Vi phạm nền nếp lặp lại nhiều lần',
+      'Mất trật tự, ảnh hưởng giờ học',
+    ],
+  },
+  {
+    key: 'parent',
+    label: 'Phụ huynh',
+    shortLabel: 'Phụ huynh',
+    guideline:
+      'Báo các trường hợp đã gọi 2 lần không liên lạc được. Mọi phản ánh, khiếu nại phải báo trong ngày (khiếu nại lớn báo trong vòng 2 giờ).',
+    quickPresets: [
+      'Đã gọi 2 lần không liên lạc được',
+      'Phụ huynh phản ánh tình hình học tập / lớp học',
+      'Phụ huynh khiếu nại (cần xử lý gấp trong 2 giờ)',
+    ],
+  },
+  {
+    key: 'retention',
+    label: 'Giữ học sinh',
+    shortLabel: 'Giữ HS',
+    guideline:
+      'Khi biết học sinh có ý định nghỉ hoặc nợ học phí kéo dài, quản lý phải báo ngay.',
+    quickPresets: [
+      'Học sinh có ý định nghỉ học',
+      'Nợ học phí kéo dài',
+      'Phụ huynh đề nghị bảo lưu / chuyển lớp',
+    ],
+  },
+  {
+    key: 'class_facility',
+    label: 'Lớp học và cơ sở',
+    shortLabel: 'Lớp & Cơ sở',
+    guideline:
+      'Báo trong ngày việc giáo viên nghỉ, đi muộn, dạy thay và các vấn đề về cơ sở vật chất (GV vi phạm báo trong 2 giờ; mất an toàn HS báo ngay).',
+    quickPresets: [
+      'Giáo viên nghỉ / bố trí dạy thay',
+      'Giáo viên đi muộn',
+      'Giáo viên vi phạm quy định (báo trong 2 giờ)',
+      'Sự cố cơ sở vật chất / trang thiết bị',
+      'Mất an toàn học sinh (báo ngay lập tức)',
+    ],
+  },
+];
+
+export const CLASS_INCIDENT_STATUS_LABELS: Record<ClassIncidentStatus, string> = {
+  new: 'Mới',
+  in_progress: 'Đang xử lý',
+  overdue: 'Quá hạn',
+  resolved: 'Đã xong',
+};
+
+export function getClassIncidentCategoryLabel(category: ClassIncidentCategory): string {
+  return (
+    CLASS_INCIDENT_CATEGORIES.find((c) => c.key === category)?.label || 'Khác'
+  );
+}
+
+export function getEffectiveIncidentStatus(
+  incident: Pick<ClassIncidentItem, 'status' | 'dueDate'>,
+  reportDate: string
+): ClassIncidentStatus {
+  if (incident.status === 'resolved') return 'resolved';
+  if (incident.status === 'overdue') return 'overdue';
+  if (
+    incident.dueDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(incident.dueDate) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(reportDate) &&
+    incident.dueDate < reportDate
+  ) {
+    return 'overdue';
+  }
+  return incident.status === 'in_progress' ? 'in_progress' : 'new';
+}
+
+export function computeClassIncidentSummary(
+  incidents: ClassIncidentItem[],
+  reportDate: string
+): ClassIncidentSummaryCounts {
+  let newCount = 0;
+  let inProgressCount = 0;
+  let overdueCount = 0;
+  let resolvedCount = 0;
+
+  for (const item of incidents || []) {
+    const eff = getEffectiveIncidentStatus(item, reportDate);
+    if (eff === 'new') newCount += 1;
+    else if (eff === 'in_progress') inProgressCount += 1;
+    else if (eff === 'overdue') overdueCount += 1;
+    else if (eff === 'resolved') resolvedCount += 1;
+  }
+
+  return { newCount, inProgressCount, overdueCount, resolvedCount };
+}
+
+/**
+ * Finds unresolved incidents from the most recent prior report for the same branch so they stay carried over to the next day.
+ */
+export function extractCarryOverIncidents(
+  allReports: DailyReport[],
+  branchCode: string,
+  targetDate: string
+): { sourceDate: string | null; incidents: ClassIncidentItem[] } {
+  const priorForBranch = (allReports || [])
+    .filter(
+      (r) =>
+        r.branchCode === branchCode &&
+        r.reportDate < targetDate &&
+        Boolean(r.classIncidentReport?.incidents && r.classIncidentReport.incidents.length > 0)
+    )
+    .sort((a, b) => b.reportDate.localeCompare(a.reportDate));
+
+  if (priorForBranch.length === 0) {
+    return { sourceDate: null, incidents: [] };
+  }
+
+  const latestPrior = priorForBranch[0];
+  const unresolved = (latestPrior.classIncidentReport?.incidents || [])
+    .filter((item) => item.status !== 'resolved')
+    .map((item) => {
+      const nextStatus = getEffectiveIncidentStatus(item, targetDate);
+      return {
+        ...item,
+        status: nextStatus === 'new' ? ('in_progress' as ClassIncidentStatus) : nextStatus,
+        carriedOverFromDate: item.carriedOverFromDate || latestPrior.reportDate,
+      };
+    });
+
+  return {
+    sourceDate: unresolved.length > 0 ? latestPrior.reportDate : null,
+    incidents: unresolved,
+  };
+}
+
+/**
+ * Validates that every incident includes a proposed management plan, and every overdue incident states both reason & alternative plan.
+ */
+export function validateClassIncidentReport(
+  report: ClassIncidentReport,
+  reportDate: string
+): string | null {
+  for (let i = 0; i < (report.incidents || []).length; i += 1) {
+    const item = report.incidents[i];
+    const idxLabel = `Sự vụ #${i + 1}${item.className ? ` (${item.className})` : ''}`;
+
+    if (!item.className.trim()) {
+      return `${idxLabel}: Vui lòng nhập tên lớp.`;
+    }
+    if (!item.studentName.trim()) {
+      return `${idxLabel}: Vui lòng ghi rõ học sinh nào (hoặc đối tượng/giáo viên liên quan).`;
+    }
+    if (!item.issueDescription.trim()) {
+      return `${idxLabel}: Vui lòng mô tả rõ vấn đề phát sinh.`;
+    }
+    if (!Number.isFinite(item.occurrenceCount) || item.occurrenceCount < 1) {
+      return `${idxLabel}: Số lần phát sinh phải từ 1 trở lên.`;
+    }
+    if (!item.proposedPlan.trim()) {
+      return `${idxLabel}: Tất cả sự vụ đều bắt buộc phải có "Đề xuất phương án xử lý" của quản lý, không chỉ nêu vấn đề.`;
+    }
+    if (!item.owner.trim()) {
+      return `${idxLabel}: Vui lòng ghi rõ người thực hiện.`;
+    }
+    if (!item.dueDate || !/^\d{4}-\d{2}-\d{2}$/.test(item.dueDate)) {
+      return `${idxLabel}: Vui lòng chọn hạn xử lý hợp lệ.`;
+    }
+
+    const effStatus = getEffectiveIncidentStatus(item, reportDate);
+    if (effStatus === 'overdue') {
+      if (!item.overdueReason?.trim() || !item.alternativePlan?.trim()) {
+        return `${idxLabel} đang ở trạng thái QUÁ HẠN: Vui lòng nêu rõ "Lý do quá hạn" và "Đề xuất phương án khác".`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Sanitizes a ClassIncidentReport before storing to Firestore (bounded array sizes, string lengths, no undefined keys).
+ */
+export function sanitizeClassIncidentReport(
+  report: ClassIncidentReport,
+  reportDate: string
+): ClassIncidentReport {
+  const validCategories = new Set<ClassIncidentCategory>([
+    'attendance',
+    'academic',
+    'conduct',
+    'parent',
+    'retention',
+    'class_facility',
+  ]);
+  const validStatuses = new Set<ClassIncidentStatus>([
+    'new',
+    'in_progress',
+    'overdue',
+    'resolved',
+  ]);
+
+  const cleanClassRows: ClassDailyStatusRow[] = (report.classRows || [])
+    .slice(0, 80)
+    .filter((row) => row && row.className && row.className.trim() !== '')
+    .map((row, idx) => ({
+      classId: String(row.classId || `cls-${idx + 1}`).slice(0, 64),
+      className: String(row.className || '').trim().slice(0, 120),
+      subjectName: String(row.subjectName || 'Chưa rõ môn').trim().slice(0, 100),
+      teacherName: String(row.teacherName || 'Chưa phân công').trim().slice(0, 150),
+      attendingCount: Math.max(0, Math.min(5000, Math.round(Number(row.attendingCount) || 0))),
+      totalStudents: Math.max(0, Math.min(5000, Math.round(Number(row.totalStudents) || 0))),
+      source: row.source === 'manual' ? 'manual' : 'app',
+      anomalyNote: String(row.anomalyNote || '').trim().slice(0, 400),
+    }));
+
+  const cleanIncidents: ClassIncidentItem[] = (report.incidents || [])
+    .slice(0, 50)
+    .map((item, idx) => {
+      const cat: ClassIncidentCategory = validCategories.has(item.category)
+        ? item.category
+        : 'attendance';
+      const rawStatus: ClassIncidentStatus = validStatuses.has(item.status)
+        ? item.status
+        : 'new';
+      const dueDate =
+        typeof item.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.dueDate)
+          ? item.dueDate
+          : reportDate;
+      const effStatus = getEffectiveIncidentStatus({ status: rawStatus, dueDate }, reportDate);
+
+      const cleanItem: ClassIncidentItem = {
+        id: String(item.id || `inc_${reportDate}_${idx + 1}`).slice(0, 80),
+        category: cat,
+        className: String(item.className || '').trim().slice(0, 120),
+        studentName: String(item.studentName || '').trim().slice(0, 150),
+        issueDescription: String(item.issueDescription || '').trim().slice(0, 500),
+        occurrenceCount: Math.max(1, Math.min(999, Math.round(Number(item.occurrenceCount) || 1))),
+        actionsTaken: String(item.actionsTaken || '').trim().slice(0, 500),
+        parentFeedback: String(item.parentFeedback || '').trim().slice(0, 500),
+        proposedPlan: String(item.proposedPlan || '').trim().slice(0, 500),
+        owner: String(item.owner || '').trim().slice(0, 120),
+        dueDate,
+        status: effStatus,
+        isUrgentEscalation: Boolean(item.isUrgentEscalation),
+      };
+
+      if (item.overdueReason && item.overdueReason.trim()) {
+        cleanItem.overdueReason = item.overdueReason.trim().slice(0, 400);
+      }
+      if (item.alternativePlan && item.alternativePlan.trim()) {
+        cleanItem.alternativePlan = item.alternativePlan.trim().slice(0, 400);
+      }
+      if (
+        item.carriedOverFromDate &&
+        /^\d{4}-\d{2}-\d{2}$/.test(item.carriedOverFromDate)
+      ) {
+        cleanItem.carriedOverFromDate = item.carriedOverFromDate;
+      }
+
+      return cleanItem;
+    });
+
+  const summary = computeClassIncidentSummary(cleanIncidents, reportDate);
+
+  return {
+    summary,
+    classRows: cleanClassRows,
+    incidents: cleanIncidents,
+    boardSupportRequests: String(report.boardSupportRequests || '').trim().slice(0, 2000),
   };
 }
 

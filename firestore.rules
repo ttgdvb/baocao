@@ -112,6 +112,48 @@ service cloud.firestore {
         (!('calculationVersion' in snap) || (snap.calculationVersion is int && snap.calculationVersion >= 1 && snap.calculationVersion <= 10));
     }
 
+    function isValidClassIncidentReport(rep) {
+      return rep is map &&
+        rep.keys().hasAll([
+          'summary',
+          'classRows',
+          'incidents',
+          'boardSupportRequests'
+        ]) &&
+        rep.keys().hasOnly([
+          'summary',
+          'classRows',
+          'incidents',
+          'boardSupportRequests'
+        ]) &&
+        rep.summary is map &&
+        rep.summary.keys().hasAll([
+          'newCount',
+          'inProgressCount',
+          'overdueCount',
+          'resolvedCount'
+        ]) &&
+        rep.summary.keys().hasOnly([
+          'newCount',
+          'inProgressCount',
+          'overdueCount',
+          'resolvedCount'
+        ]) &&
+        rep.summary.newCount is int && rep.summary.newCount >= 0 && rep.summary.newCount <= 500 &&
+        rep.summary.inProgressCount is int && rep.summary.inProgressCount >= 0 && rep.summary.inProgressCount <= 500 &&
+        rep.summary.overdueCount is int && rep.summary.overdueCount >= 0 && rep.summary.overdueCount <= 500 &&
+        rep.summary.resolvedCount is int && rep.summary.resolvedCount >= 0 && rep.summary.resolvedCount <= 500 &&
+        rep.classRows is list &&
+        rep.classRows.size() <= 80 &&
+        (rep.classRows.size() == 0 || rep.classRows[0] is map) &&
+        rep.incidents is list &&
+        rep.incidents.size() <= 50 &&
+        (rep.incidents.size() == 0 || rep.incidents[0] is map) &&
+        rep.boardSupportRequests is string &&
+        rep.boardSupportRequests.size() >= 0 &&
+        rep.boardSupportRequests.size() <= 2000;
+    }
+
     // 3. Entity Validation Blueprints
     function isValidDailyReport(data) {
       return data.keys().hasAll([
@@ -140,6 +182,7 @@ service cloud.firestore {
         'discrepancyReason',
         'remediationPlan',
         'attendanceSnapshot',
+        'classIncidentReport',
         'generalNotes',
         'teacherWorkNotes',
         'issuesAndProposals',
@@ -170,6 +213,7 @@ service cloud.firestore {
       (!('discrepancyReason' in data) || (data.discrepancyReason is string && data.discrepancyReason.size() >= 1 && data.discrepancyReason.size() <= 1000)) &&
       (!('remediationPlan' in data) || (data.remediationPlan is string && data.remediationPlan.size() >= 1 && data.remediationPlan.size() <= 1000)) &&
       (!('attendanceSnapshot' in data) || isValidAttendanceSnapshot(data.attendanceSnapshot)) &&
+      (!('classIncidentReport' in data) || isValidClassIncidentReport(data.classIncidentReport)) &&
       data.generalNotes is string &&
       data.generalNotes.size() >= 1 &&
       data.generalNotes.size() <= 1000 &&
@@ -267,6 +311,7 @@ service cloud.firestore {
           'discrepancyReason',
           'remediationPlan',
           'attendanceSnapshot',
+          'classIncidentReport',
           'generalNotes',
           'teacherWorkNotes',
           'issuesAndProposals',

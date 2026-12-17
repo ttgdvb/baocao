@@ -6,10 +6,12 @@ import {
   AttendanceSnapshot,
   CURRENT_CALCULATION_VERSION,
   IntegrationConfigStatus,
+  RawCalendarClass,
   RawCalendarSession,
   RemoteBranchItem,
   SessionEvaluationLog,
   aggregateCalendarSessions,
+  buildClassSummariesFromCalendar,
 } from '../src/types';
 
 function getVietnamTodayISO(): string {
@@ -1003,7 +1005,8 @@ export class VietBacConnectorService {
       !forceRefresh &&
       existingCached &&
       existingCached.syncStatus === 'synced' &&
-      !existingCached.isStale
+      !existingCached.isStale &&
+      Array.isArray(existingCached.classSummaries)
     ) {
       const syncedTime = new Date(existingCached.syncedAt).getTime();
       const ttlMs = Math.min(this.config.syncIntervalSec, 60) * 1000;
@@ -1050,7 +1053,15 @@ export class VietBacConnectorService {
         });
 
         const nowISO = new Date().toISOString();
-        const { sessions: rawSessions } = this.validateCalendarPayload(data, endpoint);
+        const { classes: rawClasses, sessions: rawSessions } = this.validateCalendarPayload(
+          data,
+          endpoint
+        );
+        const classSummaries = buildClassSummariesFromCalendar(
+          rawClasses as RawCalendarClass[],
+          rawSessions,
+          reportDate
+        );
 
         this.logStructured('Request', {
           branchCode,
@@ -1107,6 +1118,7 @@ export class VietBacConnectorService {
           isStale: false,
           updatedAt: nowISO,
           dataSource: 'api',
+          classSummaries,
         };
 
         this.logStructured('AggregatedSummary', {

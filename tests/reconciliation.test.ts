@@ -1,23 +1,31 @@
 import assert from 'node:assert/strict';
 import {
   CURRENT_CALCULATION_VERSION,
+  ClassIncidentReport,
   DEFAULT_VIET_BAC_BRANCHES,
+  DailyReport,
+  RawCalendarClass,
   RawCalendarSession,
   RemoteBranchItem,
   aggregateCalendarSessions,
+  buildClassSummariesFromCalendar,
+  computeClassIncidentSummary,
   evaluateReconciliation,
+  extractCarryOverIncidents,
   findDuplicateBranchLinks,
   getAvailableSoftwareStudentCount,
   getRecalculatedSnapshotMetrics,
   hasAttendanceChangedSinceSnapshot,
   mergeDefaultBranchesPreservingLinks,
+  sanitizeClassIncidentReport,
   suggestRemoteBranchMatch,
   toCleanSnapshot,
+  validateClassIncidentReport,
 } from '../src/types';
 import { VietBacConnectorService } from '../server/vietbacService';
 
 async function runAllTests() {
-  console.log('=== BẮT ĐẦU CHẠY BỘ KIỂM THỬ ĐỐI SOÁT & ĐỒNG BỘ ĐIỂM DANH (24 KỊCH BẢN) ===\n');
+  console.log('=== BẮT ĐẦU CHẠY BỘ KIỂM THỬ ĐỐI SOÁT, ĐỒNG BỘ & BÁO CÁO SỰ VỤ LỚP HỌC (28 KỊCH BẢN) ===\n');
 
   // ---------------------------------------------------------------------------
   // 1. Đăng nhập API và tự động đăng nhập lại khi phiên hết hạn (HTTP 401)
@@ -1936,10 +1944,387 @@ async function runAllTests() {
     assert.equal(r1.record?.totalAttending, 108);
     assert.equal(r2.record?.totalAttending, 10);
     assert.equal((r1.record?.totalAttending || 0) + (r2.record?.totalAttending || 0), 118);
-    console.log('✓ [24/24] Đối soát /api/reports/dashboard theo ngày VN & tổng hợp nhiều cơ sở: PASS');
+    console.log('✓ [24/28] Đối soát /api/reports/dashboard theo ngày VN & tổng hợp nhiều cơ sở: PASS');
   }
 
-  console.log('\n=== TẤT CẢ 24/24 KỊCH BẢN KIỂM THỬ ĐỀU THÀNH CÔNG (100% PASS) ===');
+  // ---------------------------------------------------------------------------
+  // 25. Tự động tổng hợp danh sách lớp & sĩ số từ API điểm danh (buildClassSummariesFromCalendar + VietBacConnectorService)
+  // ---------------------------------------------------------------------------
+  {
+    const d = '2026-12-10';
+    const rawClasses: RawCalendarClass[] = [
+      {
+        classId: 501,
+        name: 'Toán 9A1',
+        subjectName: 'Toán',
+        teachers: [{ fullName: 'Nguyễn Thị Lan' }],
+      },
+      {
+        classId: 502,
+        name: 'Tiếng Anh 8B',
+        subjectName: 'Tiếng Anh',
+        teachers: [{ name: 'Trần Văn Minh' }, { fullName: 'Lê Thu Hà' }],
+      },
+      {
+        classId: 503,
+        name: 'Vật Lý 9C (Dời lịch)',
+        subjectName: 'Vật Lý',
+        teachers: [{ fullName: 'Phạm Văn Nam' }],
+      },
+    ];
+    const rawSessions: RawCalendarSession[] = [
+      {
+        date: d,
+        classId: 501,
+        shiftId: 1,
+        sessionId: 9001,
+        startTime: '17:30',
+        endTime: '19:00',
+        state: 'marked',
+        due: true,
+        present: 14,
+        makeup: 1,
+        supplementary: 2,
+        absent: 2,
+        unreachable: 1,
+        expected: 19,
+        recorded: 19,
+      },
+      // Duplicate session -> must be deduplicated
+      {
+        date: d,
+        classId: 501,
+        shiftId: 1,
+        sessionId: 9001,
+        state: 'marked',
+        due: true,
+        present: 14,
+        makeup: 1,
+        supplementary: 2,
+        absent: 2,
+        unreachable: 1,
+        expected: 19,
+        recorded: 19,
+      },
+      {
+        date: d,
+        classId: 502,
+        shiftId: 2,
+        sessionId: 9002,
+        state: 'marked',
+        due: true,
+        present: 10,
+        makeup: 0,
+        supplementary: 0,
+        absent: 1,
+        unreachable: 0,
+        expected: 11,
+        recorded: 11,
+      },
+      // Moved session -> must be excluded from classSummaries
+      {
+        date: d,
+        classId: 503,
+        shiftId: 1,
+        sessionId: 9003,
+        state: 'moved',
+        due: false,
+        present: 12,
+        expected: 12,
+        recorded: 12,
+      },
+    ];
+
+    const summaries = buildClassSummariesFromCalendar(rawClasses, rawSessions, d);
+    assert.equal(summaries.length, 2, 'Chỉ tổng hợp 2 lớp hoạt động (loại lớp moved)');
+    const anh8b = summaries.find((c) => c.classId === '502');
+    const toan9a1 = summaries.find((c) => c.classId === '501');
+    assert.ok(toan9a1);
+    assert.equal(toan9a1.className, 'Toán 9A1');
+    assert.equal(toan9a1.subjectName, 'Toán');
+    assert.equal(toan9a1.teacherName, 'Nguyễn Thị Lan');
+    assert.equal(toan9a1.attendingCount, 17, 'Có mặt = 14 C + 1 B + 2 TC = 17');
+    assert.equal(toan9a1.totalStudents, 19);
+    assert.equal(toan9a1.shiftLabel, '17:30-19:00');
+    assert.ok(anh8b);
+    assert.equal(anh8b.teacherName, 'Trần Văn Minh, Lê Thu Hà');
+    assert.equal(anh8b.attendingCount, 10);
+    assert.equal(anh8b.totalStudents, 11);
+
+    // Verify VietBacConnectorService attaches classSummaries on sync
+    const mockFetch: typeof fetch = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/login')) {
+        return new Response(JSON.stringify({ data: { id: 1, username: 'admin' } }), {
+          status: 200,
+          headers: { 'set-cookie': 'sid=ok; Path=/' },
+        });
+      }
+      if (url.includes('/api/class-sessions/calendar')) {
+        return new Response(
+          JSON.stringify({ data: { classes: rawClasses, sessions: rawSessions } }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const connector = new VietBacConnectorService({
+      customFetch: mockFetch,
+      skipDiskLoad: true,
+      enableStructuredLogs: false,
+    });
+    connector.updateConfig({
+      apiUrl: 'https://app.giaoducvietbac.edu.vn',
+      username: 'admin',
+      password: 'pwd',
+      syncIntervalSec: 60,
+    });
+    const syncRes = await connector.syncBranchAttendance({
+      branchCode: 'lam-thao',
+      attendanceBranchId: '6',
+      reportDate: d,
+      forceRefresh: true,
+    });
+    assert.equal(syncRes.record?.classSummaries?.length, 2);
+    assert.equal(syncRes.record?.classSummaries?.[1].className, 'Toán 9A1');
+    console.log('✓ [25/28] Tự động tổng hợp danh sách lớp & sĩ số từ API điểm danh: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 26. Kế thừa sự vụ chưa xong sang ngày hôm sau & tự chuyển trạng thái Quá hạn
+  // ---------------------------------------------------------------------------
+  {
+    const priorReport: DailyReport = {
+      id: '2026-12-09_lam-thao',
+      reportDate: '2026-12-09',
+      branchCode: 'lam-thao',
+      branchName: 'Lâm Thao',
+      attendingCount: 50,
+      absentCount: 2,
+      generalNotes: 'Ổn định',
+      teacherWorkNotes: 'Ổn định',
+      issuesAndProposals: 'Không có',
+      hasUrgentIssue: false,
+      authorUid: 'u1',
+      authorName: 'QL Lâm Thao',
+      classIncidentReport: {
+        summary: { newCount: 1, inProgressCount: 1, overdueCount: 0, resolvedCount: 1 },
+        classRows: [],
+        incidents: [
+          {
+            id: 'inc_1',
+            category: 'attendance',
+            className: 'Toán 9A1',
+            studentName: 'Nguyễn Văn A',
+            issueDescription: 'Nghỉ không phép',
+            occurrenceCount: 2,
+            actionsTaken: 'Đã gọi điện PH',
+            parentFeedback: 'PH xin cho con học bù',
+            proposedPlan: 'Sắp xếp học bù thứ 6',
+            owner: 'QL Lâm Thao',
+            dueDate: '2026-12-12',
+            status: 'new',
+          },
+          {
+            id: 'inc_2',
+            category: 'academic',
+            className: 'Anh 8B',
+            studentName: 'Trần Thị B',
+            issueDescription: 'Không làm bài tập 2 buổi liên tiếp',
+            occurrenceCount: 2,
+            actionsTaken: 'GV đã nhắc',
+            parentFeedback: 'Chưa nghe máy',
+            proposedPlan: 'Gọi lại PH và ở lại 15 phút hoàn thành bài',
+            owner: 'GVCN',
+            dueDate: '2026-12-09', // Past due relative to 2026-12-10
+            status: 'in_progress',
+          },
+          {
+            id: 'inc_done',
+            category: 'conduct',
+            className: 'Văn 7A',
+            studentName: 'Lê Văn C',
+            issueDescription: 'Nói chuyện riêng',
+            occurrenceCount: 1,
+            actionsTaken: 'Nhắc nhở',
+            parentFeedback: 'PH đồng thuận',
+            proposedPlan: 'Theo dõi thêm',
+            owner: 'GVCN',
+            dueDate: '2026-12-09',
+            status: 'resolved',
+          },
+        ],
+        boardSupportRequests: '',
+      },
+    };
+
+    const carry = extractCarryOverIncidents([priorReport], 'lam-thao', '2026-12-10');
+    assert.equal(carry.sourceDate, '2026-12-09');
+    assert.equal(carry.incidents.length, 2, 'Chỉ giữ lại sự vụ chưa xong, loại bỏ sự vụ đã xong');
+    const c1 = carry.incidents.find((i) => i.id === 'inc_1');
+    const c2 = carry.incidents.find((i) => i.id === 'inc_2');
+    assert.equal(c1?.status, 'in_progress', 'Sự vụ mới từ hôm trước chuyển sang Đang xử lý');
+    assert.equal(c1?.carriedOverFromDate, '2026-12-09');
+    assert.equal(c2?.status, 'overdue', 'Sự vụ hết hạn (09/12 < 10/12) tự động chuyển sang Quá hạn');
+    assert.equal(c2?.carriedOverFromDate, '2026-12-09');
+    console.log('✓ [26/28] Kế thừa sự vụ chưa xong sang ngày hôm sau & tự đánh dấu Quá hạn: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 27. Kiểm tra ràng buộc bắt buộc: mọi sự vụ phải có đề xuất phương án xử lý; quá hạn phải có lý do + phương án khác
+  // ---------------------------------------------------------------------------
+  {
+    const baseReport: ClassIncidentReport = {
+      summary: { newCount: 1, inProgressCount: 0, overdueCount: 0, resolvedCount: 0 },
+      classRows: [],
+      incidents: [
+        {
+          id: 'inc_missing_plan',
+          category: 'retention',
+          className: 'Toán 9A1',
+          studentName: 'Phạm Minh D',
+          issueDescription: 'Học sinh có ý định nghỉ học',
+          occurrenceCount: 1,
+          actionsTaken: 'Đã trao đổi sơ bộ',
+          parentFeedback: 'Chưa chốt',
+          proposedPlan: '   ', // Missing proposed plan!
+          owner: 'QL cơ sở',
+          dueDate: '2026-12-11',
+          status: 'new',
+        },
+      ],
+      boardSupportRequests: '',
+    };
+
+    const errMissingPlan = validateClassIncidentReport(baseReport, '2026-12-10');
+    assert.ok(
+      errMissingPlan && errMissingPlan.includes('Đề xuất phương án xử lý'),
+      'Phải chặn gửi báo cáo khi sự vụ thiếu đề xuất phương án xử lý'
+    );
+
+    const overdueWithoutReason: ClassIncidentReport = {
+      ...baseReport,
+      incidents: [
+        {
+          ...baseReport.incidents[0],
+          proposedPlan: 'Hẹn gặp phụ huynh trực tiếp',
+          dueDate: '2026-12-08', // Past due on 2026-12-10!
+          status: 'in_progress',
+          overdueReason: '',
+          alternativePlan: '',
+        },
+      ],
+    };
+    const errOverdue = validateClassIncidentReport(overdueWithoutReason, '2026-12-10');
+    assert.ok(
+      errOverdue && errOverdue.includes('QUÁ HẠN'),
+      'Phải yêu cầu lý do quá hạn và đề xuất phương án khác khi quá hạn'
+    );
+
+    const validOverdue: ClassIncidentReport = {
+      ...overdueWithoutReason,
+      incidents: [
+        {
+          ...overdueWithoutReason.incidents[0],
+          overdueReason: 'Phụ huynh đi công tác đến 11/12 mới về',
+          alternativePlan: 'Gọi video trao đổi với phụ huynh lúc 20h00 tối nay và mời dự giờ thứ 7',
+        },
+      ],
+    };
+    assert.equal(validateClassIncidentReport(validOverdue, '2026-12-10'), null);
+    console.log('✓ [27/28] Ràng buộc bắt buộc đề xuất phương án xử lý & lý do + phương án khác khi quá hạn: PASS');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 28. Chuẩn hóa dữ liệu sự vụ (sanitizeClassIncidentReport & computeClassIncidentSummary) trước khi lưu Firestore
+  // ---------------------------------------------------------------------------
+  {
+    const dirty: ClassIncidentReport = {
+      summary: { newCount: 99, inProgressCount: 99, overdueCount: 99, resolvedCount: 99 },
+      classRows: [
+        {
+          classId: '501',
+          className: '  Toán 9A1  ',
+          subjectName: 'Toán',
+          teacherName: 'Cô Lan',
+          attendingCount: 15,
+          totalStudents: 16,
+          source: 'app',
+          anomalyNote: '  1 HS nghỉ không phép  ',
+        },
+        {
+          classId: 'empty_manual',
+          className: '   ',
+          subjectName: '',
+          teacherName: '',
+          attendingCount: 0,
+          totalStudents: 0,
+          source: 'manual',
+          anomalyNote: '',
+        },
+      ],
+      incidents: [
+        {
+          id: 'inc_a',
+          category: 'parent',
+          className: 'Toán 9A1',
+          studentName: 'Nguyễn A',
+          issueDescription: 'Đã gọi 2 lần không liên lạc được',
+          occurrenceCount: 2,
+          actionsTaken: 'Gọi 2 lần, nhắn Zalo',
+          parentFeedback: 'Chưa phản hồi',
+          proposedPlan: 'Nhờ GVCN nhắn nhóm phụ huynh và gọi lại lúc 19h',
+          owner: 'QL cơ sở',
+          dueDate: '2026-12-10',
+          status: 'new',
+          overdueReason: '',
+          alternativePlan: undefined,
+        },
+        {
+          id: 'inc_b',
+          category: 'class_facility',
+          className: 'Anh 8B',
+          studentName: 'GV Trần B',
+          issueDescription: 'Giáo viên đi muộn 10 phút',
+          occurrenceCount: 1,
+          actionsTaken: 'QL vào ổn định lớp',
+          parentFeedback: 'Không có',
+          proposedPlan: 'Nhắc nhở bằng văn bản và kiểm tra chấm công tuần này',
+          owner: 'QL cơ sở',
+          dueDate: '2026-12-09',
+          status: 'in_progress',
+          overdueReason: 'Chưa họp được với GV cuối buổi',
+          alternativePlan: 'Họp trực tiếp đầu giờ sáng mai lúc 8h30',
+        },
+      ],
+      boardSupportRequests: '  Đề nghị BGĐ duyệt sửa điều hòa phòng 202  ',
+    };
+
+    const clean = sanitizeClassIncidentReport(dirty, '2026-12-10');
+    assert.equal(clean.classRows.length, 1, 'Loại bỏ dòng lớp trống');
+    assert.equal(clean.classRows[0].className, 'Toán 9A1');
+    assert.equal(clean.classRows[0].anomalyNote, '1 HS nghỉ không phép');
+    assert.equal(clean.summary.newCount, 1);
+    assert.equal(clean.summary.overdueCount, 1, 'Tự tính lại summary chuẩn theo reportDate');
+    assert.equal(clean.incidents[1].status, 'overdue');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(clean.incidents[0], 'overdueReason'),
+      false,
+      'Không lưu trường optional rỗng lên Firestore'
+    );
+    assert.equal(clean.boardSupportRequests, 'Đề nghị BGĐ duyệt sửa điều hòa phòng 202');
+
+    const recomputed = computeClassIncidentSummary(clean.incidents, '2026-12-10');
+    assert.deepEqual(recomputed, {
+      newCount: 1,
+      inProgressCount: 0,
+      overdueCount: 1,
+      resolvedCount: 0,
+    });
+    console.log('✓ [28/28] Chuẩn hóa ClassIncidentReport & tính thống kê sự vụ: PASS');
+  }
+
+  console.log('\n=== TẤT CẢ 28/28 KỊCH BẢN KIỂM THỬ ĐỀU THÀNH CÔNG (100% PASS) ===');
 }
 
 runAllTests().catch((err) => {

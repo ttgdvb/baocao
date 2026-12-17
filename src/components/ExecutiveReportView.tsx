@@ -6,15 +6,20 @@ import {
   AttendanceDailyRecord,
   AttendanceSnapshot,
   BranchConfig,
+  CLASS_INCIDENT_STATUS_LABELS,
+  ClassIncidentReport,
   DailyReport,
   ReconciliationEvaluation,
   SAMPLE_REPORTS_DATA,
+  computeClassIncidentSummary,
   evaluateReconciliation,
   formatDateTimeVN,
   formatDateVN,
   formatNumberVN,
   formatSignedDiffVN,
   getActualTotalStudents,
+  getClassIncidentCategoryLabel,
+  getEffectiveIncidentStatus,
   getRecalculatedSnapshotMetrics,
   getTodayISO,
   hasAttendanceChangedSinceSnapshot,
@@ -711,6 +716,118 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
   const issuesSectionData = buildIssuesSectionData();
   const sectionAssessmentParagraphs = buildGeneralAssessmentParagraphs();
 
+  // Consolidated Class Status & Incident Reports across submitted branches
+  interface BranchClassIncidentSection {
+    branchCode: string;
+    branchName: string;
+    report: ClassIncidentReport;
+    summary: ReturnType<typeof computeClassIncidentSummary>;
+  }
+
+  const branchClassIncidentSections: BranchClassIncidentSection[] = [];
+  let sysIncNew = 0;
+  let sysIncInProgress = 0;
+  let sysIncOverdue = 0;
+  let sysIncResolved = 0;
+  let sysIncUrgent = 0;
+
+  for (const r of orderedSubmittedReports) {
+    const cir = r.classIncidentReport;
+    if (!cir) continue;
+    const hasContent =
+      (cir.classRows && cir.classRows.length > 0) ||
+      (cir.incidents && cir.incidents.length > 0) ||
+      Boolean(cir.boardSupportRequests && cir.boardSupportRequests.trim() !== '');
+    if (!hasContent) continue;
+
+    const sum = computeClassIncidentSummary(cir.incidents || [], selectedDate);
+    sysIncNew += sum.newCount;
+    sysIncInProgress += sum.inProgressCount;
+    sysIncOverdue += sum.overdueCount;
+    sysIncResolved += sum.resolvedCount;
+    sysIncUrgent += (cir.incidents || []).filter((i) => i.isUrgentEscalation).length;
+
+    branchClassIncidentSections.push({
+      branchCode: r.branchCode,
+      branchName: r.branchName,
+      report: cir,
+      summary: sum,
+    });
+  }
+
+  const totalSystemClassIncidents =
+    sysIncNew + sysIncInProgress + sysIncOverdue + sysIncResolved;
+
+  const buildClassIncidentCopyLines = (): string[] => {
+    if (branchClassIncidentSections.length === 0) {
+      return [
+        `Chưa có cơ sở nào ghi nhận tình hình chi tiết từng lớp hoặc sự vụ lớp học trong ngày ${formattedDate}.`,
+      ];
+    }
+
+    const lines: string[] = [
+      `Tổng hợp sự vụ toàn hệ thống: Mới: ${sysIncNew} | Đang xử lý: ${sysIncInProgress} | Quá hạn: ${sysIncOverdue} | Đã xong: ${sysIncResolved} (Tổng: ${totalSystemClassIncidents}${
+        sysIncUrgent > 0 ? `, Khẩn 2h/An toàn: ${sysIncUrgent}` : ''
+      }).`,
+    ];
+
+    for (const sec of branchClassIncidentSections) {
+      lines.push(
+        `• Cơ sở ${sec.branchName} [Mới: ${sec.summary.newCount}, Đang XL: ${sec.summary.inProgressCount}, Quá hạn: ${sec.summary.overdueCount}, Đã xong: ${sec.summary.resolvedCount}]:`
+      );
+      if (sec.report.classRows.length > 0) {
+        lines.push('  Tình hình các lớp:');
+        for (const row of sec.report.classRows) {
+          lines.push(
+            `    - ${row.className} | Môn: ${row.subjectName} | GV: ${row.teacherName} | Sĩ số: ${row.attendingCount}/${row.totalStudents}${
+              row.anomalyNote ? ` | Bất thường: ${row.anomalyNote}` : ''
+            }`
+          );
+        }
+      }
+      if (sec.report.incidents.length > 0) {
+        lines.push('  Sự vụ phát sinh:');
+        sec.report.incidents.forEach((inc, idx) => {
+          const effStatus = getEffectiveIncidentStatus(inc, selectedDate);
+          const catLabel = getClassIncidentCategoryLabel(inc.category);
+          const stLabel = CLASS_INCIDENT_STATUS_LABELS[effStatus];
+          lines.push(
+            `    ${idx + 1}. [${catLabel} | ${stLabel}${
+              inc.isUrgentEscalation ? ' | KHẨN' : ''
+            }] Lớp ${inc.className} - HS/Đối tượng: ${inc.studentName} (Lần thứ ${
+              inc.occurrenceCount
+            }): ${inc.issueDescription}`
+          );
+          if (inc.actionsTaken) {
+            lines.push(`       Đã xử lý: ${inc.actionsTaken}`);
+          }
+          if (inc.parentFeedback) {
+            lines.push(`       Phản hồi PH: ${inc.parentFeedback}`);
+          }
+          lines.push(`       Đề xuất phương án xử lý: ${inc.proposedPlan}`);
+          lines.push(
+            `       Người thực hiện: ${inc.owner} | Hạn: ${formatDateVN(inc.dueDate)}`
+          );
+          if (effStatus === 'overdue' || inc.overdueReason || inc.alternativePlan) {
+            if (inc.overdueReason) {
+              lines.push(`       Lý do quá hạn: ${inc.overdueReason}`);
+            }
+            if (inc.alternativePlan) {
+              lines.push(`       Đề xuất phương án khác: ${inc.alternativePlan}`);
+            }
+          }
+        });
+      }
+      if (sec.report.boardSupportRequests?.trim()) {
+        lines.push(
+          `  Việc cần BGĐ quyết định/hỗ trợ: ${sec.report.boardSupportRequests.trim()}`
+        );
+      }
+    }
+
+    return lines;
+  };
+
   const handleSeedSampleForSelectedDate = async () => {
     setIsSeeding(true);
     try {
@@ -803,7 +920,10 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
       'IV. VẤN ĐỀ CẦN XỬ LÝ / CHỈ ĐẠO',
       ...issuesSectionData.copyLines,
       '',
-      'V. NHẬN ĐỊNH CHUNG',
+      'V. BÁO CÁO TÌNH HÌNH LỚP HỌC & SỰ VỤ CÁC CƠ SỞ',
+      ...buildClassIncidentCopyLines(),
+      '',
+      'VI. NHẬN ĐỊNH CHUNG',
       ...sectionAssessmentParagraphs,
     ];
 
@@ -1926,10 +2046,266 @@ export const ExecutiveReportView: React.FC<ExecutiveReportViewProps> = ({
           )}
         </div>
 
-        {/* SECTION V: NHẬN ĐỊNH CHUNG */}
+        {/* SECTION V: BÁO CÁO TÌNH HÌNH LỚP HỌC & SỰ VỤ CÁC CƠ SỞ */}
+        <div className="mb-6 sm:mb-7">
+          <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-2">
+            V. BÁO CÁO TÌNH HÌNH LỚP HỌC & SỰ VỤ CÁC CƠ SỞ
+          </h2>
+
+          {branchClassIncidentSections.length === 0 ? (
+            <p className="font-document text-sm sm:text-base text-slate-800 leading-relaxed">
+              Chưa có cơ sở nào ghi nhận chi tiết tình hình lớp học hoặc sự vụ phát sinh trong ngày{' '}
+              {formattedDate}.
+            </p>
+          ) : (
+            <div className="space-y-4">
+              {/* System-wide 4-count summary strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center font-sans">
+                <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+                  <div className="text-[11px] text-slate-600">Sự vụ mới</div>
+                  <div className="font-mono font-bold text-base text-blue-900">{sysIncNew}</div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+                  <div className="text-[11px] text-slate-600">Đang xử lý</div>
+                  <div className="font-mono font-bold text-base text-amber-800">
+                    {sysIncInProgress}
+                  </div>
+                </div>
+                <div
+                  className={`border rounded-lg px-2.5 py-2 ${
+                    sysIncOverdue > 0
+                      ? 'bg-red-50 border-red-300 text-red-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-900'
+                  }`}
+                >
+                  <div className="text-[11px] font-medium">Quá hạn</div>
+                  <div className="font-mono font-bold text-base">{sysIncOverdue}</div>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2">
+                  <div className="text-[11px] text-slate-600">Đã xong</div>
+                  <div className="font-mono font-bold text-base text-emerald-800">
+                    {sysIncResolved}
+                  </div>
+                </div>
+              </div>
+
+              {/* Per-branch separated sections */}
+              {branchClassIncidentSections.map((sec) => (
+                <div
+                  key={`cir-${sec.branchCode}`}
+                  className="border border-slate-300 rounded-lg p-3.5 sm:p-4 space-y-3 bg-white"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+                    <div className="font-document font-bold text-sm sm:text-base text-slate-950">
+                      Cơ sở {sec.branchName}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-sans">
+                      <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-200 font-semibold">
+                        Mới: {sec.summary.newCount}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-semibold">
+                        Đang XL: {sec.summary.inProgressCount}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border font-semibold ${
+                          sec.summary.overdueCount > 0
+                            ? 'bg-red-50 text-red-900 border-red-300'
+                            : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        Quá hạn: {sec.summary.overdueCount}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-900 border border-emerald-200 font-semibold">
+                        Đã xong: {sec.summary.resolvedCount}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Per-class daily status table */}
+                  {sec.report.classRows.length > 0 && (
+                    <div>
+                      <div className="text-xs font-sans font-semibold text-slate-700 mb-1.5">
+                        1. Tình hình các lớp ({sec.report.classRows.length} lớp — sĩ số từ phần mềm điểm danh):
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse border border-slate-800 text-xs font-document">
+                          <thead>
+                            <tr className="bg-slate-100 text-slate-900">
+                              <th className="border border-slate-800 px-2 py-1.5 text-left font-bold">
+                                Tên lớp
+                              </th>
+                              <th className="border border-slate-800 px-2 py-1.5 text-left font-bold">
+                                Môn
+                              </th>
+                              <th className="border border-slate-800 px-2 py-1.5 text-left font-bold">
+                                Giáo viên
+                              </th>
+                              <th className="border border-slate-800 px-2 py-1.5 text-center font-bold whitespace-nowrap">
+                                Sĩ số (Có mặt/Tổng)
+                              </th>
+                              <th className="border border-slate-800 px-2 py-1.5 text-left font-bold">
+                                Điểm bất thường
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {sec.report.classRows.map((row) => (
+                              <tr key={row.classId}>
+                                <td className="border border-slate-800 px-2 py-1 font-semibold text-slate-950">
+                                  {row.className}
+                                </td>
+                                <td className="border border-slate-800 px-2 py-1 text-slate-800">
+                                  {row.subjectName}
+                                </td>
+                                <td className="border border-slate-800 px-2 py-1 text-slate-800">
+                                  {row.teacherName}
+                                </td>
+                                <td className="border border-slate-800 px-2 py-1 text-center font-mono font-bold text-slate-950 whitespace-nowrap">
+                                  {row.attendingCount}/{row.totalStudents}
+                                </td>
+                                <td className="border border-slate-800 px-2 py-1 text-slate-800">
+                                  {row.anomalyNote || (
+                                    <span className="text-slate-400 italic">Bình thường</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Per-class incidents list */}
+                  {sec.report.incidents.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-xs font-sans font-semibold text-slate-700">
+                        2. Chi tiết sự vụ của từng lớp ({sec.report.incidents.length} sự vụ):
+                      </div>
+                      <div className="space-y-2.5">
+                        {sec.report.incidents.map((inc, idx) => {
+                          const effStatus = getEffectiveIncidentStatus(inc, selectedDate);
+                          const isOverdue = effStatus === 'overdue';
+                          return (
+                            <div
+                              key={inc.id}
+                              className={`pl-3 border-l-2 py-1 font-document text-xs sm:text-sm space-y-1 ${
+                                isOverdue
+                                  ? 'border-red-600 bg-red-50/40 pr-2.5 rounded-r'
+                                  : inc.isUrgentEscalation
+                                  ? 'border-amber-600 bg-amber-50/40 pr-2.5 rounded-r'
+                                  : 'border-blue-800'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5 font-sans text-[11px]">
+                                <span className="font-bold text-slate-900">#{idx + 1}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-950 border border-blue-200 font-semibold">
+                                  {getClassIncidentCategoryLabel(inc.category)}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border font-semibold ${
+                                    effStatus === 'overdue'
+                                      ? 'bg-red-100 text-red-900 border-red-300'
+                                      : effStatus === 'resolved'
+                                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                                      : effStatus === 'in_progress'
+                                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                      : 'bg-slate-100 text-slate-800 border-slate-300'
+                                  }`}
+                                >
+                                  {CLASS_INCIDENT_STATUS_LABELS[effStatus]}
+                                </span>
+                                {inc.isUrgentEscalation && (
+                                  <span className="px-1.5 py-0.5 rounded bg-red-700 text-white font-semibold">
+                                    KHẨN (2h / An toàn)
+                                  </span>
+                                )}
+                                {inc.carriedOverFromDate && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200">
+                                    Giữ tiếp từ {formatDateVN(inc.carriedOverFromDate)}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="text-slate-950 leading-relaxed">
+                                <strong>Lớp {inc.className}</strong> — HS/Đối tượng:{' '}
+                                <strong>{inc.studentName}</strong> (Lần thứ{' '}
+                                <span className="font-mono font-bold">{inc.occurrenceCount}</span>):{' '}
+                                {inc.issueDescription}
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 text-slate-800 leading-relaxed">
+                                {inc.actionsTaken && (
+                                  <div>
+                                    <span className="font-semibold">• Đã xử lý:</span>{' '}
+                                    {inc.actionsTaken}
+                                  </div>
+                                )}
+                                {inc.parentFeedback && (
+                                  <div>
+                                    <span className="font-semibold">• Phản hồi PH:</span>{' '}
+                                    {inc.parentFeedback}
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="text-blue-950 leading-relaxed">
+                                <span className="font-bold">• Đề xuất phương án xử lý:</span>{' '}
+                                {inc.proposedPlan}
+                              </div>
+
+                              <div className="text-slate-700 text-xs font-sans">
+                                <span>
+                                  <strong>Người thực hiện:</strong> {inc.owner}
+                                </span>
+                                <span className="mx-2 text-slate-400">·</span>
+                                <span>
+                                  <strong>Hạn xử lý:</strong>{' '}
+                                  <span className="font-mono">{formatDateVN(inc.dueDate)}</span>
+                                </span>
+                              </div>
+
+                              {(isOverdue || inc.overdueReason || inc.alternativePlan) && (
+                                <div className="mt-1 p-2 bg-red-50 border border-red-200 rounded text-xs text-red-950 space-y-0.5">
+                                  {inc.overdueReason && (
+                                    <div>
+                                      <strong>Lý do quá hạn:</strong> {inc.overdueReason}
+                                    </div>
+                                  )}
+                                  {inc.alternativePlan && (
+                                    <div>
+                                      <strong>Đề xuất phương án khác:</strong>{' '}
+                                      {inc.alternativePlan}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Board support requests at end of branch report */}
+                  {sec.report.boardSupportRequests?.trim() && (
+                    <div className="p-2.5 bg-amber-50/70 border border-amber-200 rounded-md font-document text-xs sm:text-sm text-amber-950">
+                      <span className="font-bold">
+                        Việc cần Ban Giám đốc quyết định / hỗ trợ:
+                      </span>{' '}
+                      {sec.report.boardSupportRequests.trim()}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* SECTION VI: NHẬN ĐỊNH CHUNG */}
         <div>
           <h2 className="text-sm sm:text-base font-bold text-slate-950 mb-1.5">
-            V. NHẬN ĐỊNH CHUNG
+            VI. NHẬN ĐỊNH CHUNG
           </h2>
           {sectionAssessmentParagraphs.map((paragraph, idx) => (
             <p

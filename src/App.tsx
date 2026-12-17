@@ -708,6 +708,7 @@ function MainWorkspace() {
                 onDateChange={setSelectedDate}
                 branches={branches}
                 reportsForDate={reportsForDate}
+                recentReports={recentReports}
                 attendanceByBranch={attendanceByBranch}
                 onAttendanceUpdated={handleMergeAttendanceRecords}
                 preselectedBranchCode={preselectedBranchCode}
